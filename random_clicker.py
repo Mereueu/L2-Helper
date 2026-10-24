@@ -1,0 +1,6747 @@
+"""Click at random points on the primary screen once per second.
+
+Press { (or the overlay's Start button) to start clicking, press { again to
+pause. Works from any window. Moving the mouse into any screen corner also
+pauses. Quit with the overlay's Quit button or Ctrl+C in the terminal.
+
+An always-on-top overlay menu (see Overlay) shows the clicker state, click
+count, current target, screenshot age and admin status. Drag its title bar
+to move it; the clicker never clicks on it.
+
+A second background thread saves a screenshot of the primary screen to
+screenshot.png once per second, overwriting the previous one.
+
+A third background thread reads the target window at the top middle of
+the screen with the Windows OCR engine once per second. The latest target
+name is available from current_target.get(). OCR needs:
+    py -3.14 -m pip install winrt-runtime winrt-Windows.Media.Ocr
+        winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams
+        winrt-Windows.Foundation winrt-Windows.Foundation.Collections
+        winrt-Windows.Globalization
+
+The background loops run in threads (see start_background); the main
+thread runs the overlay window.
+"""
+
+import asyncio
+import base64
+import ctypes
+import datetime
+import hashlib
+import hmac
+import json
+import winreg
+import ctypes.wintypes as wt
+import difflib
+import math
+import os
+import random
+import re
+import struct
+import sys
+import threading
+import time
+import tkinter as tk
+import traceback
+import zlib
+
+INTERVAL_SECONDS = 1.0
+POLL_SECONDS = 0.02
+CORNER_MARGIN = 5  # pixels from a corner that count as "in the corner"
+
+SCREENSHOT_INTERVAL_SECONDS = 1.0
+# Where the log, screenshots and saved names go: next to the script, or next
+# to the .exe when built with PyInstaller (which runs from a temporary folder).
+SCRIPT_DIR = os.path.dirname(os.path.abspath(
+    sys.executable if getattr(sys, "frozen", False) else __file__))
+# License: a key is made for one PC (its Machine ID) and has its expiry date
+# inside, signed with this secret - keygen.py makes keys with the same secret.
+LICENSE_PATH = os.path.join(SCRIPT_DIR, "license.key")
+LICENSE_SECRET_FILE = "license_secret.txt"  # 64 hex digits; never shared or uploaded
+
+
+def _load_license_secret():
+    """The secret is kept out of the code: in license_secret.txt next to this
+    file, or built into the .exe (PyInstaller --add-data, see build_exe.ps1)."""
+    places = [getattr(sys, "_MEIPASS", None), SCRIPT_DIR,
+              os.path.dirname(os.path.abspath(__file__))]
+    for folder in places:
+        path = os.path.join(folder, LICENSE_SECRET_FILE) if folder else None
+        if path and os.path.isfile(path):
+            with open(path, encoding="ascii") as f:
+                return bytes.fromhex(f.read().strip())
+    raise SystemExit(f"{LICENSE_SECRET_FILE} is missing - it holds the license secret "
+                     "and must be next to the program (it's not in the repository).")
+
+
+LICENSE_SECRET = _load_license_secret()
+LICENSE_EPOCH = datetime.date(2026, 1, 1)  # expiry is stored as days after this
+
+CAPTURE_DIR = os.path.join(SCRIPT_DIR, "Capture")  # all saved .png pictures go here
+os.makedirs(CAPTURE_DIR, exist_ok=True)
+SCREENSHOT_PATH = os.path.join(CAPTURE_DIR, "screenshot.png")
+
+# Names edited with the overlay's EDIT CP button: one line per position.
+CP_NAMES_PATH = os.path.join(SCRIPT_DIR, "cp_names.txt")
+CP_NAME_SLOTS = 6
+SRCCOPY = 0x00CC0020
+CAPTUREBLT = 0x40000000  # include layered (e.g. transparent) windows
+DIB_RGB_COLORS = 0
+BI_RGB = 0
+COLORONCOLOR = 3  # StretchBlt mode: plain pixel-repeat enlarging
+
+# Target window at the top middle of the game screen (x, y, width, height),
+# for a 1920x1080 screen. Stops just left of the window's close "X".
+TARGET_REGION = (865, 0, 180, 85)
+# The game keeps its windows the same pixel size at every resolution and pins
+# them to an edge or the middle of the screen. So the regions in this file are
+# measured on 1920x1080 and moved to the same place on the game window's real
+# size: an anchor says what each one is pinned to, horizontally and vertically
+# ("start" = left/top edge, "middle", "end" = right/bottom edge).
+REFERENCE_SIZE = (1920, 1080)
+TARGET_ANCHOR = ("middle", "start")  # top middle
+TARGET_OCR_SCALE = 3  # small game text reads much better enlarged
+TARGET_OCR_INTERVAL_SECONDS = 1.0
+TARGET_OCR_LANGUAGE = "en-US"
+
+# Game interface panels the clicker must not click (x, y, width, height),
+# for a 1920x1080 screen with the current interface layout. Random clicks
+# only land in the game world outside these rectangles.
+CLICK_EXCLUDED_REGIONS = [
+    (0, 0, 410, 90),        # character status (HP/MP) and buff icons, top left
+    (855, 0, 215, 90),      # target window, top middle
+    (1075, 0, 135, 25),     # small icon bar right of the target window
+    (0, 180, 405, 845),     # chat window, left side
+    (1645, 15, 250, 230),   # minimap, top right
+    (1860, 0, 60, 760),     # menu button column, right edge
+    (1600, 370, 265, 75),   # quest notification, right side
+    (695, 820, 545, 235),   # skill bar, bottom middle
+    (1265, 840, 255, 220),  # auto-use supplies / auto next target panel
+    (1545, 995, 375, 60),   # menu buttons, bottom right
+    (1835, 935, 85, 60),    # small buttons above the bottom-right menu
+    (0, 1045, 1920, 35),    # EXP / status bar, bottom edge
+]
+
+OVERLAY_POSITION = (420, 95)  # top-left corner of the overlay menu on screen
+OVERLAY_ALPHA = 0.9  # 1.0 = fully opaque
+OVERLAY_CLICK_MARGIN = 10  # keep clicks this many pixels away from the overlay
+OVERLAY_REFRESH_MS = 200
+OVERLAY_SCALE = 1.0  # size of the overlay's text and spacing (1.0 = original size)
+# Every overlay window has a resize grip in a bottom corner; the sizes you pick
+# are saved here and used again at the next start.
+LAYOUT_PATH = os.path.join(SCRIPT_DIR, "overlay_layout.json")
+OVERLAY_SCALE_RANGE = (0.75, 2.0)  # smallest and largest size the grip allows
+INSTANCE_PREVIEW_WIDTH_RANGE = (120, 640)  # px, for the MULTIBAR previews
+
+# Text typed into the game by the INVITE CP / INVITE CQ overlay buttons.
+# "lines" are typed as written. "line_per_cp_name" is typed once for every
+# filled EDIT CP position (empty positions are skipped), with {name}
+# replaced by that position's name.
+# For each line: Enter opens the chat box (if INVITE_OPEN_CHAT_WITH_ENTER),
+# the line is typed, and Enter sends it (if INVITE_PRESS_ENTER), with
+# delay_seconds between lines. Clicking pauses while a message is typed.
+INVITE_MESSAGES = {
+    "CP": {"line_per_cp_name": "/invite {name}", "delay_seconds": 5.0},
+    "CQ": {"lines": [], "delay_seconds": 1.0},
+}
+INVITE_OPEN_CHAT_WITH_ENTER = True
+INVITE_CHAT_OPEN_DELAY_SECONDS = 1.0  # give the chat box time to open
+INVITE_PRESS_ENTER = True
+INVITE_KEY_DELAY_SECONDS = 0.02  # pause between key events while typing
+
+# SPAM overlay button: while on, presses these keys in order, over and over,
+# with SPAM_INTERVAL_SECONDS between presses. Keys only go to the window
+# that was in front when SPAM was turned on (normally the game).
+# SPAMEDIT changes both and saves them to SPAM_SETTINGS_PATH; these are the defaults.
+SPAM_KEYS = "1234567890"
+SPAM_INTERVAL_SECONDS = 0.05  # 20 keys a second (0.2 ms flooded the game)
+SPAM_SETTINGS_PATH = os.path.join(SCRIPT_DIR, "spam_settings.json")
+SPAM_MIN_INTERVAL_MS, SPAM_MAX_INTERVAL_MS = 10, 5000  # what SPAMEDIT accepts
+
+# MULTIBAR overlay button: opens a sidebar at the right edge of the screen
+# with a live preview of every game window; click one to switch to it.
+GAME_PROCESS_NAMES = ("l2.bin", "l2.exe")  # the game's program file, lower case
+INSTANCE_PREVIEW_WIDTH = 260  # px; smaller when many games don't fit the screen
+# The previews are labelled with each game's character name ("112 GayPing"),
+# read from its status window (above the CP/HP/MP/VP bars, wherever it has
+# been moved) whenever that game is in front.
+CHARACTER_NAME_INTERVAL_SECONDS = 3.0
+
+# 2 SPOTS overlay button (called AUTOWALK in the code and the log): walks
+# holding these keys in turn - W until you get
+# a target, a pause, then S until the next target, a pause, then W again...
+AUTOWALK_KEYS = "ws"
+AUTOWALK_TARGET_PAUSE = 5.0  # seconds to wait once you have a target
+AUTOWALK_KEY = "w"  # the forward key (AUTO-ROAM walks with it)
+
+# A. RESS / A. PARTY overlay buttons: while on, watch for the "... is
+# attempting to do a resurrection that restores ... XP. Accept?" / "Do you
+# accept party invitation?" dialog and click its green OK.
+RESS_REGION = (560, 330, 800, 420)  # x, y, w, h: middle of the screen
+RESS_ANCHOR = ("middle", "middle")
+PARTY_REGION = (330, 860, 440, 220)  # x, y, w, h: bottom left, over the chat
+PARTY_ANCHOR = ("start", "end")
+RESS_OCR_SCALE = 2
+RESS_CHECK_SECONDS = 1.0
+RESS_AFTER_CLICK_SECONDS = 1.0  # wait after clicking OK before looking again
+
+# RETALIATE overlay button: while on, watches for the pink "you're being
+# attacked" icon; when it appears: click it a few times, hold left Ctrl and
+# turn SPAM on. When the icon has been gone a while: let go of Ctrl, SPAM off.
+RETALIATE_CLICKS = 3
+RETALIATE_CLICK_GAP = 0.15  # seconds between those clicks
+RETALIATE_ICON_GONE_SECONDS = 3.0  # icon gone this long = attack over
+RETALIATE_CHECK_SECONDS = 0.3  # how often to look for the icon
+# Where to look for it: the whole game window except the top 90 px (status
+# and buff icons) and the bottom 40 px (EXP bar).
+RETALIATE_MARGINS = (90, 40)
+RETALIATE_MATCH = 40  # max average colour difference from the saved icon
+# The icon's picture: 9x9 points 4 px apart around its centre (RGB hex).
+RETALIATE_ICON_TEMPLATE = (
+    "79062e2a071c200516b7418a711e49732552ed7de12305120d0004c842821c0414030101"
+    "f879dfef86e1fadfd5f5dcd2060000350d1f040000be4e553b110dffc0fdce3a95f4c8c7"
+    "f4c8c78d38721f040d9e3b22030001be4e552d080f180916fde8e383514b873e5f310718"
+    "71281ff9a126fad13ba2360cfce3dae1b8b69c6661cd9699c8b0ad210a18fcf055f6e2ca"
+    "f2cdb89c735bfffaf9cc9f94fff9fabd88852b091ebb721f7e463fad7862f6e2ca782136"
+    "cc9f94dcb7b5b89897bc6d20d15e23e29124aa5e66c2938b721a424d0f25ecd7d3978685"
+    "92362ca33e281404091e09171f16286f163b490c205a26348d7a7e")
+
+# AUTO-ROAM overlay button: wander inside a circle around the spot where it
+# was started. Each step turns the camera (right-button drag) and walks
+# forward for a moment; position is tracked by adding up turns and walking
+# time, measured in seconds of walking (no minimap needed).
+SHOW_AUTO_ROAM = False  # True puts the AUTO-ROAM button back on the overlay
+SHOW_TWO_SPOTS = False  # True puts the 2 SPOTS (autowalk) button back on the overlay
+SHOW_START = False  # True puts the clicker's Start/Pause button back on the overlay
+ROAM_RADIUS_SECONDS = 5.0  # circle radius: seconds of walking from the start
+ROAM_STEP_SECONDS = (1.0, 2.0)  # each walk lasts a random time in this range
+ROAM_DEG_PER_PIXEL = 0.228  # camera turn per pixel of right-drag (measured)
+ROAM_TURN_POINT = (960, 600)  # where the mouse sits while turning the camera
+# Every few steps it walks back to the middle and checks it's really there by
+# comparing the view (camera turned back to the starting direction) with the
+# screenshot taken at the start; if it's off, it tries short steps in a few
+# directions and keeps whichever brings the view closest to the start.
+ROAM_CHECK_EVERY = 6  # roaming steps between returns to the middle
+ROAM_VIEW_MATCH = 3.0  # view difference at or below this = back in the middle
+ROAM_PROBE_SECONDS = 0.4  # length of each short search step near the middle
+ROAM_PROBE_ROUNDS = 6  # search rounds before taking a fresh start screenshot
+ROAM_START_SCREENSHOT = os.path.join(CAPTURE_DIR, "roam_start.png")
+
+# SCAN SHOPS overlay button: opens every Sell private store on screen, hovers
+# each item and reads its tooltip. It only reports - it never buys.
+SHOW_SCAN_SHOPS = False  # True puts the SCAN SHOPS button back on the overlay
+SCAN_SLOT_PITCH = 36.3  # pixels between item slots in a store window
+SCAN_SLOT_COLS, SCAN_SLOT_ROWS = 6, 7
+SCAN_TOOLTIP_SCALE = 3  # tooltips are read enlarged, like the target window
+SCAN_NAME_MATCH = 0.8  # how close (0-1) an OCR'd name must be to the search
+SCAN_RESULTS_PATH = os.path.join(SCRIPT_DIR, "market_scan.csv")
+
+MINIMIZE_CONSOLE = True  # minimize the cmd window when the script starts
+
+# Everything the script prints also goes to this file (the console window of
+# an administrator run can't be read by other programs).
+LOG_PATH = os.path.join(SCRIPT_DIR, "random_clicker.log")
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+KEYEVENTF_SCANCODE = 0x0008
+MAPVK_VK_TO_VSC = 0
+VK_RETURN = 0x0D
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
+SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
+VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
+
+user32 = ctypes.windll.user32
+user32.SetProcessDPIAware()  # use real pixel coordinates on scaled displays
+user32.VkKeyScanW.restype = ctypes.c_short
+user32.GetDC.restype = wt.HDC
+user32.GetDC.argtypes = [wt.HWND]
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+
+gdi32 = ctypes.windll.gdi32
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleBitmap.restype = wt.HBITMAP
+gdi32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.BitBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD]
+gdi32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p,
+                            ctypes.c_void_p, wt.UINT]
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wt.HDC]
+gdi32.SetStretchBltMode.argtypes = [wt.HDC, ctypes.c_int]
+gdi32.StretchBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             wt.DWORD]
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wt.DWORD),
+        ("biWidth", wt.LONG),
+        ("biHeight", wt.LONG),
+        ("biPlanes", wt.WORD),
+        ("biBitCount", wt.WORD),
+        ("biCompression", wt.DWORD),
+        ("biSizeImage", wt.DWORD),
+        ("biXPelsPerMeter", wt.LONG),
+        ("biYPelsPerMeter", wt.LONG),
+        ("biClrUsed", wt.DWORD),
+        ("biClrImportant", wt.DWORD),
+    ]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_ulong),
+        ("wParamL", ctypes.c_ushort),
+        ("wParamH", ctypes.c_ushort),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("u", _INPUTUNION)]
+
+
+def screen_size():
+    return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+
+def cursor_pos():
+    pt = POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return pt.x, pt.y
+
+
+def in_corner(x, y, width, height):
+    near_x = x <= CORNER_MARGIN or x >= width - 1 - CORNER_MARGIN
+    near_y = y <= CORNER_MARGIN or y >= height - 1 - CORNER_MARGIN
+    return near_x and near_y
+
+
+def mouse_input(flags, dx=0, dy=0):
+    inp = INPUT(type=INPUT_MOUSE)
+    inp.u.mi = MOUSEINPUT(dx, dy, 0, flags, 0, 0)
+    return inp
+
+
+def game_client_rect(hwnd=None):
+    """(x, y, width, height) on screen of the game's picture (its window
+    without the title bar and borders). hwnd defaults to the game in use;
+    the whole screen if it isn't a game window."""
+    hwnd = hwnd or game_hwnd()
+    if hwnd and _u32.IsWindow(hwnd) and hwnd in game_windows():
+        width, height = client_size(hwnd)
+        if width > 0 and height > 0:
+            origin = POINT(0, 0)
+            _u32.ClientToScreen(hwnd, ctypes.byref(origin))
+            return origin.x, origin.y, width, height
+    return (0, 0, *screen_size())
+
+
+def game_region(region, anchor, hwnd=None):
+    """A region measured on a REFERENCE_SIZE game, moved to the same place on
+    the real game window: pinned to its left/top edge, middle, or right/
+    bottom edge as `anchor` says (see REFERENCE_SIZE). Screen coordinates."""
+    gx, gy, gw, gh = game_client_rect(hwnd)
+    x, y, w, h = region
+    w, h = min(w, gw), min(h, gh)
+
+    def place(v, size, ref, real, pin):
+        if pin == "middle":
+            v = v + (real - ref) / 2
+        elif pin == "end":
+            v = v + real - ref
+        return max(0, min(round(v), real - size))
+
+    return (gx + place(x, w, REFERENCE_SIZE[0], gw, anchor[0]),
+            gy + place(y, h, REFERENCE_SIZE[1], gh, anchor[1]), w, h)
+
+
+def in_excluded_region(x, y):
+    regions = list(CLICK_EXCLUDED_REGIONS)
+    m = OVERLAY_CLICK_MARGIN
+    for ox, oy, ow, oh in overlay_rects.get() or []:
+        regions.append((ox - m, oy - m, ow + 2 * m, oh + 2 * m))
+    return any(rx <= x < rx + rw and ry <= y < ry + rh for rx, ry, rw, rh in regions)
+
+
+def random_game_point(width, height, tries=1000):
+    """A random point in the game world: not on an interface panel and away
+    from the screen edges (so it never lands in a pause corner).
+    Returns None if no such point is found."""
+    for _ in range(tries):
+        x = random.randint(CORNER_MARGIN + 1, width - 2 - CORNER_MARGIN)
+        y = random.randint(CORNER_MARGIN + 1, height - 2 - CORNER_MARGIN)
+        if not in_excluded_region(x, y):
+            return x, y
+    return None
+
+
+def click(x, y, right=False):
+    """Inject a click the way Chrome Remote Desktop does
+    (remoting/host/input_injector_win.cc): absolute coordinates normalized
+    to 0..65535 across the virtual desktop, with the move, button-down and
+    button-up events sent together in a single SendInput call.
+    right=True: a right click."""
+    vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    if vw <= 1 or vh <= 1:
+        return
+    rx = min(max(x - vx, 0), vw)
+    ry = min(max(y - vy, 0), vh)
+    nx = (rx * 65535) // (vw - 1)
+    ny = (ry * 65535) // (vh - 1)
+    inputs = (INPUT * 3)(
+        mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny),
+        mouse_input(MOUSEEVENTF_RIGHTDOWN if right else MOUSEEVENTF_LEFTDOWN),
+        mouse_input(MOUSEEVENTF_RIGHTUP if right else MOUSEEVENTF_LEFTUP),
+    )
+    if user32.SendInput(3, inputs, ctypes.sizeof(INPUT)) != 3:
+        print(f"SendInput failed (error {ctypes.GetLastError()})")
+
+
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except OSError:
+        return False
+
+
+def key_combo_for(char):
+    """Return (virtual key, required modifier keys) that type `char`
+    on the current keyboard layout, e.g. Shift+[ on a US layout."""
+    result = user32.VkKeyScanW(ord(char))
+    if result == -1:
+        raise SystemExit(f"The key {char!r} is not on the current keyboard layout.")
+    vk = result & 0xFF
+    flags = (result >> 8) & 0xFF
+    modifiers = []
+    if flags & 1:
+        modifiers.append(VK_SHIFT)
+    if flags & 2:
+        modifiers.append(VK_CONTROL)
+    if flags & 4:
+        modifiers.append(VK_MENU)
+    return vk, modifiers
+
+
+def is_down(vk):
+    return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+class LatestValue:
+    """A value one thread writes and others read."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._value = None
+
+    def get(self):
+        with self._lock:
+            return self._value
+
+    def set(self, value):
+        with self._lock:
+            self._value = value
+
+
+class ClickerState:
+    """Clicker on/off state and click count, shared by the clicker thread
+    and the overlay."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._active = False
+        self._clicks = 0
+
+    def toggle(self):
+        with self._lock:
+            self._active = not self._active
+
+    def pause(self):
+        with self._lock:
+            self._active = False
+
+    def add_click(self):
+        with self._lock:
+            self._clicks += 1
+            return self._clicks
+
+    def snapshot(self):
+        """Returns (active, clicks)."""
+        with self._lock:
+            return self._active, self._clicks
+
+
+clicker_state = ClickerState()
+current_target = LatestValue()  # latest target name, or None if no target
+ocr_status = LatestValue()  # None while starting, "on", or why OCR is off
+last_screenshot_time = LatestValue()  # time.monotonic() of the last saved screenshot
+overlay_rects = LatestValue()  # [(x, y, width, height)] of the overlay windows on screen
+game_window = LatestValue()  # the last window in front that isn't one of ours (the game)
+multibar_tiles = LatestValue()  # [(game window, x, y, w, h)] of MULTIBAR's live previews on screen
+ui_requests = []  # things other threads (the phone) ask the overlay to do, e.g. "open multibar"
+
+
+def game_hwnd():
+    """The game's window: the last foreign window that was in front. Overlay
+    buttons use it instead of 'the window in front', since hovering over the
+    overlay makes the overlay the window in front."""
+    return game_window.get() or user32.GetForegroundWindow()
+
+
+names_editor_open = threading.Event()  # set while the EDIT CP window is open
+scan_window_open = threading.Event()  # set while the SCAN SHOPS window is open
+
+
+def overlay_input_open():
+    """True while an overlay window you can type into is open, so hotkeys
+    and key spam must not fire."""
+    return names_editor_open.is_set() or scan_window_open.is_set() or spam_editor_open.is_set()
+
+
+def load_names(path, slots):
+    """Read one name per line; always returns `slots` entries ("" = empty)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            names = [line.strip() for line in f.read().splitlines()]
+    except FileNotFoundError:
+        names = []
+    return (names + [""] * slots)[:slots]
+
+
+def save_names(path, names):
+    temp_path = path + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(names) + "\n")
+    os.replace(temp_path, path)
+
+
+cp_names = LatestValue()  # list of CP_NAME_SLOTS names, "" for an empty position
+cp_names.set(load_names(CP_NAMES_PATH, CP_NAME_SLOTS))
+
+
+def clicker_loop(stop_event):
+    """Click while the clicker is on (only its overlay button turns it on or
+    off - there are no hotkeys), until stop_event is set."""
+    width, height = screen_size()
+    print(f"Screen: {width}x{height}.")
+    if is_admin():
+        print("Running as administrator: clicks can reach admin windows too.")
+    else:
+        print("NOT running as administrator: Windows will silently drop clicks "
+              "on apps that run as administrator.")
+    print("Use the overlay buttons; moving the mouse into a screen corner pauses "
+          "clicking. Ctrl+C here quits.")
+
+    was_active = False
+    next_click = 0.0
+    while not stop_event.is_set():
+        active, _ = clicker_state.snapshot()
+        if active and in_corner(*cursor_pos(), width, height):
+            clicker_state.pause()
+            active = False
+            print("Mouse in a corner - pausing.")
+
+        # Started or paused here, by the key, or by the overlay button.
+        if active != was_active:
+            print("Clicking STARTED." if active else "Clicking PAUSED.")
+            next_click = time.monotonic()
+            was_active = active
+
+        if active and time.monotonic() >= next_click:
+            point = random_game_point(width, height)
+            if point is None:
+                print("No clickable game-world area left - check CLICK_EXCLUDED_REGIONS.")
+                clicker_state.pause()
+                continue
+            x, y = point
+            click(x, y)
+            print(f"Click {clicker_state.add_click()} at ({x}, {y})")
+            next_click += INTERVAL_SECONDS
+
+        stop_event.wait(POLL_SECONDS)
+    print(f"Clicker stopped. Total clicks: {clicker_state.snapshot()[1]}")
+
+
+def capture_screen():
+    """Grab the primary screen. Returns (width, height, BGRA pixel bytes),
+    top row first."""
+    width, height = screen_size()
+    return capture_region(0, 0, width, height)
+
+
+def capture_region(x, y, w, h, scale=1):
+    """Grab a w x h rectangle of the screen at (x, y), enlarged `scale` times.
+    Returns (width, height, BGRA pixel bytes), top row first."""
+    width, height = w * scale, h * scale
+    screen_dc = user32.GetDC(None)
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+    old = gdi32.SelectObject(mem_dc, bitmap)
+    try:
+        if scale == 1:
+            gdi32.BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY | CAPTUREBLT)
+        else:
+            # Blocky enlarging: in testing, smooth (HALFTONE) enlarging made
+            # OCR split "JUMP" into "JU M p".
+            gdi32.SetStretchBltMode(mem_dc, COLORONCOLOR)
+            gdi32.StretchBlt(mem_dc, 0, 0, width, height, screen_dc, x, y, w, h,
+                             SRCCOPY | CAPTUREBLT)
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        header.biWidth = width
+        header.biHeight = -height  # negative = top-down rows
+        header.biPlanes = 1
+        header.biBitCount = 32
+        header.biCompression = BI_RGB
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        if not gdi32.GetDIBits(mem_dc, bitmap, 0, height, pixels,
+                               ctypes.byref(header), DIB_RGB_COLORS):
+            raise OSError("GetDIBits failed")
+        return width, height, pixels.raw
+    finally:
+        gdi32.SelectObject(mem_dc, old)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(None, screen_dc)
+
+
+def encode_png(width, height, bgra):
+    """Encode BGRA pixels as an RGB PNG file (bytes)."""
+    rgb = bytearray(width * height * 3)
+    rgb[0::3] = bgra[2::4]
+    rgb[1::3] = bgra[1::4]
+    rgb[2::3] = bgra[0::4]
+    stride = width * 3
+    # Each row starts with filter type 0 (none).
+    raw = b"".join(b"\x00" + rgb[i:i + stride] for i in range(0, len(rgb), stride))
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def screenshot_loop(stop_event):
+    """Save a screenshot to SCREENSHOT_PATH every SCREENSHOT_INTERVAL_SECONDS,
+    replacing the previous one, until stop_event is set."""
+    print(f"Saving a screenshot every {SCREENSHOT_INTERVAL_SECONDS:g}s to {SCREENSHOT_PATH}")
+    temp_path = SCREENSHOT_PATH + ".tmp"
+    saved = 0
+    next_shot = time.monotonic()
+    while not stop_event.is_set():
+        try:
+            png = encode_png(*capture_screen())
+            with open(temp_path, "wb") as f:
+                f.write(png)
+            # Swap in the new file in one step, so readers never see half a picture.
+            os.replace(temp_path, SCREENSHOT_PATH)
+            saved += 1
+            last_screenshot_time.set(time.monotonic())
+        except OSError as e:
+            print(f"Screenshot failed: {e}")
+        next_shot += SCREENSHOT_INTERVAL_SECONDS
+        # If a capture ran long, skip missed slots instead of bursting.
+        next_shot = max(next_shot, time.monotonic())
+        stop_event.wait(next_shot - time.monotonic())
+    print(f"Screenshots stopped. Total saved: {saved}")
+
+
+def create_ocr_engine():
+    from winrt.windows.globalization import Language
+    from winrt.windows.media.ocr import OcrEngine
+
+    language = Language(TARGET_OCR_LANGUAGE)
+    if OcrEngine.is_language_supported(language):
+        return OcrEngine.try_create_from_language(language)
+    return OcrEngine.try_create_from_user_profile_languages()
+
+
+async def ocr_boxes(engine, width, height, bgra):
+    """Run Windows OCR on BGRA pixels. Returns one (text, x0, y0, x1, y1)
+    per recognized line, with the line's box in image pixels."""
+    from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.storage.streams import DataWriter
+
+    # Screen captures can have alpha 0; make every pixel opaque so the OCR
+    # engine doesn't treat the image as transparent.
+    pixels = bytearray(bgra)
+    pixels[3::4] = b"\xff" * (len(pixels) // 4)
+    writer = DataWriter()
+    writer.write_bytes(pixels)
+    bitmap = SoftwareBitmap.create_copy_from_buffer(
+        writer.detach_buffer(), BitmapPixelFormat.BGRA8, width, height)
+    result = await engine.recognize_async(bitmap)
+    boxes = []
+    for line in result.lines:
+        # OCR sometimes joins unrelated text on the same row (a player's name
+        # next to a window title), so split a line wherever there's a wide gap.
+        segments = [[]]
+        for word in line.words:
+            rect = word.bounding_rect
+            if segments[-1]:
+                prev = segments[-1][-1].bounding_rect
+                if rect.x - (prev.x + prev.width) > 2.5 * max(rect.height, prev.height):
+                    segments.append([])
+            segments[-1].append(word)
+        for words in segments:
+            text = " ".join(word.text for word in words).strip()
+            rects = [word.bounding_rect for word in words]
+            if not text:
+                continue
+            boxes.append((text, int(min(r.x for r in rects)), int(min(r.y for r in rects)),
+                          int(max(r.x + r.width for r in rects)),
+                          int(max(r.y + r.height for r in rects))))
+    return boxes
+
+
+async def ocr_lines(engine, width, height, bgra):
+    """Run Windows OCR on BGRA pixels. Returns the recognized lines of text."""
+    return [text for text, *_ in await ocr_boxes(engine, width, height, bgra)]
+
+
+def whiten(bgra):
+    """Make coloured text (e.g. green and red prices) as readable as white
+    text: every pixel becomes grey at the level of its brightest channel."""
+    level = bytes(map(max, bgra[0::4], bgra[1::4], bgra[2::4]))
+    out = bytearray(len(bgra))
+    out[0::4] = out[1::4] = out[2::4] = level
+    return bytes(out)
+
+
+async def ocr_region(engine, x, y, w, h, scale=1, whiten_text=False):
+    """OCR a screen rectangle (enlarged `scale` times, optionally whitened).
+    Returns lines as (text, x0, y0, x1, y1) in screen coordinates."""
+    width, height, bgra = capture_region(x, y, w, h, scale)
+    if whiten_text:
+        bgra = whiten(bgra)
+    return [(text, x + x0 // scale, y + y0 // scale, x + x1 // scale, y + y1 // scale)
+            for text, x0, y0, x1, y1 in await ocr_boxes(engine, width, height, bgra)]
+
+
+_AMOUNT_WORDS = {"billion": 10 ** 9, "million": 10 ** 6, "thousand": 10 ** 3}
+
+
+def amount_from_words(text):
+    """'(29 Billion 366 Million 100 Thousand Adena)' -> 29366100000."""
+    parts = re.findall(r"(\d+)\s*(billion|million|thousand)?", text.lower())
+    return sum(int(n) * _AMOUNT_WORDS.get(unit, 1) for n, unit in parts) if parts else None
+
+
+def amount_from_digits(text):
+    """'Unit Price : 48,700,000 Adena' -> 48700000 (digits after the colon)."""
+    digits = re.sub(r"\D", "", text.split(":", 1)[-1])
+    return int(digits) if digits else None
+
+
+def compact(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def parse_item_tooltip(lines):
+    """Read a store item's tooltip lines (text, x0, y0, x1, y1).
+    Sell stores show 'Name (qty)', 'Unit Price : N Adena' (or just
+    'Price : N Adena' for a single item), 'Total Price : N Adena' and the
+    total in words. Buy stores show 'Price : For Each N Adena', the unit
+    price in words and 'Quantity : N'.
+    Windows OCR usually can't read the game's coloured price digits, but
+    reads the price in words reliably, so the words are the main source:
+    the total (sell) or unit price (buy), with unit = total / quantity,
+    which must divide exactly. 'verified' is True only when readable digits
+    agree with the words. Returns a dict, or None if there's no price."""
+    lines = sorted(lines, key=lambda ln: (ln[2], ln[1]))
+    price_i = next((i for i, ln in enumerate(lines) if "price" in compact(ln[0])), None)
+    if price_i is None:
+        return None
+    px = lines[price_i][1]
+    # The name is the closest real line above the price inside the tooltip:
+    # tooltip lines never start left of the price line, and stray bits of
+    # game text behind the tooltip's edge are short.
+    above = [ln for ln in lines[:price_i] if px - 10 <= ln[1] <= px + 80
+             and len(re.findall(r"[A-Za-z]", ln[0])) >= 3]
+    raw_name = above[-1][0] if above else ""
+    m = re.search(r"\((\d[\d,]*)\)?\s*$", raw_name)
+    qty = int(m.group(1).replace(",", "")) if m else None
+    name = re.sub(r"\s*\(\d[\d,]*\)?\s*$", "", raw_name).strip()
+
+    unit = total = words = None
+    words_is_unit = False
+    for text, *_ in lines[price_i:price_i + 6]:
+        key = compact(text)
+        if key.startswith("totalprice"):
+            total = amount_from_digits(text)
+        elif key.startswith(("unitprice", "price")):
+            unit = amount_from_digits(text)
+        elif key.startswith("quantity"):
+            qty = amount_from_digits(text)
+        elif text.lstrip().startswith("(") and "adena" in key:
+            words = amount_from_words(text)
+            words_is_unit = "foreach" in key
+    qty = qty or 1
+    digit_unit, digit_total = unit, total
+    if words is None:
+        return None
+    if words_is_unit:
+        unit, total = words, words * qty
+        verified = digit_unit == words
+    else:
+        if words % qty:
+            return None  # the words can't be right if they don't divide by the quantity
+        total, unit = words, words // qty
+        verified = digit_total == words or (digit_unit is not None and digit_unit * qty == words)
+    return {"name": name, "qty": qty, "unit": unit, "total": total, "verified": verified}
+
+
+def parse_target_name(lines):
+    """Pick the target name out of the target window's lines of text.
+    The window shows the name, then "Clan ..." and "Alliance ..." lines."""
+    for line in lines:
+        if not line.lower().startswith(("clan", "alliance")):
+            return line
+    return None
+
+
+character_names = {}  # game window -> character name read from its status window
+# The names are kept in this file too, so a restart of the helper still knows
+# which open game window is which character (a window is only matched again
+# while it's the same game program that was running when its name was read).
+CHARACTER_NAMES_PATH = os.path.join(SCRIPT_DIR, "character_names.json")
+_name_candidates = {}  # game window -> a new name read once (needs a second read)
+
+
+def _window_pid(hwnd):
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def save_character_names():
+    data = {str(int(h)): {"name": n, "pid": _window_pid(h)} for h, n in character_names.items()}
+    try:
+        temp_path = CHARACTER_NAMES_PATH + ".tmp"
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(temp_path, CHARACTER_NAMES_PATH)
+    except OSError as e:
+        print(f"MULTIBAR: could not save the character names: {e}")
+
+
+def load_character_names():
+    """Names of the game windows that are still open (same window, same game)."""
+    try:
+        with open(CHARACTER_NAMES_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    for hwnd_text, entry in data.items() if isinstance(data, dict) else ():
+        try:
+            hwnd = int(hwnd_text)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and user32.IsWindow(hwnd)
+                and _window_pid(hwnd) == entry.get("pid") and entry.get("name")):
+            character_names[hwnd] = re.sub(r"^\W+|\W+$", "", str(entry["name"])) or str(entry["name"])
+    if character_names:
+        print(f"MULTIBAR: remembered {', '.join(character_names.values())}.")
+# Set while MULTIBAR brings each unnamed game to the front to read its name.
+name_discovery = threading.Event()
+_front_since = [None, 0.0]  # [game window in front, time.monotonic() it came to the front]
+# The CP / HP / MP / VP labels at the left of the status window's bars, as
+# the game draws them (# = light text pixel), 13 px apart.
+STATUS_LABELS = {
+    "CP": ("...###...#####..",
+           "..#...#...#...#.",
+           ".#........#...#.",
+           ".#........#...#.",
+           ".#........####..",
+           ".#........#.....",
+           "..#...#...#.....",
+           "...###...###...."),
+    "HP": (".##..###.#####..",
+           ".#....#...#...#.",
+           ".#....#...#...#.",
+           ".######...#...#.",
+           ".#....#...####..",
+           ".#....#...#.....",
+           ".#....#...#.....",
+           ".##...##.###...."),
+    "MP": (".#....#..#####..",
+           ".##...#...#...#.",
+           ".##..##...#...#.",
+           ".#...##...#...#.",
+           ".#.##.#...####..",
+           ".#.##.#...#.....",
+           ".#....#...#.....",
+           "##....#..###...."),
+    "VP": ("###..###.#####..",
+           ".#....#...#...#.",
+           ".#........#...#.",
+           "..#..#....#...#.",
+           "..#..#....####..",
+           "...##.....#.....",
+           "...##.....#.....",
+           ".........###...."),
+}
+STATUS_LABEL_PITCH = 13  # px from one label to the next
+STATUS_TEXT_LEVEL = 140  # a pixel is label text when R, G and B are all at least this
+_LABEL_ROWS = {name: [bytes(c == "#" for c in row) for row in rows]
+               for name, rows in STATUS_LABELS.items()}
+_P_TOP = b"\x00\x01\x01\x01\x01\x01\x00"  # top of the P every label ends with
+_P_COLUMN = 8  # where _P_TOP (with its blank pixel before) starts inside a label
+
+
+def light_text_mask(bgra):
+    """One byte per pixel: 1 where R, G and B are all >= STATUS_TEXT_LEVEL."""
+    table = bytes(int(v >= STATUS_TEXT_LEVEL) for v in range(256))
+    n = len(bgra) // 4
+    mask = (int.from_bytes(bgra[0::4].translate(table), "big")
+            & int.from_bytes(bgra[1::4].translate(table), "big")
+            & int.from_bytes(bgra[2::4].translate(table), "big"))
+    return mask.to_bytes(n, "big")
+
+
+def find_status_labels(width, height, bgra):
+    """Find the status window by its CP, HP, MP and VP labels stacked 13 px
+    apart (at least 3 of the 4 must match). Returns [(x, y)] of the top left
+    of the CP label."""
+    mask = light_text_mask(bgra)
+    names = list(STATUS_LABELS)
+
+    def mismatches(name, x, y):
+        if x < 0 or y < 0 or x + 16 > width or y + 8 > height:
+            return 99
+        return sum((int.from_bytes(mask[(y + r) * width + x:(y + r) * width + x + 16], "big")
+                    ^ int.from_bytes(row, "big")).bit_count()
+                   for r, row in enumerate(_LABEL_ROWS[name]))
+
+    found = []
+    for y in range(height):
+        row = mask[y * width:(y + 1) * width]
+        x = row.find(_P_TOP)
+        while x >= 0:
+            # This P could belong to any of the four labels.
+            for k in range(4):
+                lx, ly = x - _P_COLUMN, y - k * STATUS_LABEL_PITCH
+                if (lx, ly) in found:
+                    continue
+                good = sum(mismatches(name, lx, ly + i * STATUS_LABEL_PITCH) <= 6
+                           for i, name in enumerate(names))
+                if good >= 3:
+                    found.append((lx, ly))
+            x = row.find(_P_TOP, x + 1)
+    return found
+
+async def read_character_name(engine):
+    """If a game window is in front, find its status window (wherever it
+    has been moved) by the CP / HP / MP / VP labels, and save the character
+    name above them (after the level number) in character_names."""
+    hwnd = user32.GetForegroundWindow()
+    if hwnd not in game_windows():
+        return
+    # Right after a switch the screen can still show the previous game, so
+    # only read once this game has been in front for a moment.
+    if _front_since[0] != hwnd:
+        _front_since[:] = [hwnd, time.monotonic()]
+    if time.monotonic() - _front_since[1] < 0.5:
+        return
+    origin = POINT(0, 0)
+    _u32.ClientToScreen(hwnd, ctypes.byref(origin))
+    cw, ch = client_size(hwnd)
+    if cw <= 0 or ch <= 0:
+        return
+
+    width, height, bgra = capture_region(origin.x, origin.y, cw, ch)
+    spots = find_status_labels(width, height, bgra)
+    if not spots:
+        return
+    # The name line ("112 GayPing") sits just above the CP label.
+    x, y = spots[0]
+    lines = await ocr_region(engine, origin.x + max(0, x - 9),
+                             origin.y + max(0, y - 27), 220, 26, scale=2)
+    # Drop the level and any bit of the level box's frame read as , or |
+    name = re.sub(r"^\W*\d+\W*", "", lines[-1][0]).strip() if lines else ""
+    name = re.sub(r"^\W+|\W+$", "", name)  # stray marks at either end
+    if len(re.findall(r"\w", name)) < 2 or " " in name:  # character names have no spaces
+        return
+    # Spam settings are kept per name, so a misread ("SushiSlaye") must not
+    # replace a good name: a new name only counts once it's read twice in a row.
+    if character_names.get(hwnd) != name:
+        if _name_candidates.get(hwnd) != name:
+            _name_candidates[hwnd] = name
+            return
+        print(f"MULTIBAR: game window {hwnd} is {name}.")
+        character_names[hwnd] = name
+        save_character_names()
+    _name_candidates.pop(hwnd, None)
+
+
+async def _target_ocr_async(stop_event):
+    try:
+        engine = create_ocr_engine()
+    except ImportError as e:
+        import site
+        print(f"Target OCR disabled: the winrt packages can't be loaded ({e}). "
+              f"Looked in: {[p for p in sys.path if 'site-packages' in p]}; "
+              f"your user packages are in {site.getusersitepackages()} "
+              "(see the top of this file).")
+        ocr_status.set("off: winrt missing")
+        return
+    if engine is None:
+        print("Target OCR disabled: Windows has no OCR language installed.")
+        ocr_status.set("off: no OCR language")
+        return
+    ocr_status.set("on")
+    print(f"Reading the target window every {TARGET_OCR_INTERVAL_SECONDS:g}s "
+          f"(OCR language: {engine.recognizer_language.language_tag}).")
+
+    next_read = next_name_read = time.monotonic()
+    previous_read = None
+    while not stop_event.is_set():
+        try:
+            if time.monotonic() >= next_name_read or name_discovery.is_set():
+                next_name_read = time.monotonic() + CHARACTER_NAME_INTERVAL_SECONDS
+                await read_character_name(engine)
+            front = user32.GetForegroundWindow()
+            region = game_region(TARGET_REGION, TARGET_ANCHOR,
+                                 front if front in game_windows() else None)
+            lines = await ocr_lines(engine, *capture_region(*region, TARGET_OCR_SCALE))
+            name = parse_target_name(lines)
+            # Only accept a new name once two reads in a row agree, so a
+            # one-off misread (e.g. "JU M p") is ignored.
+            if name == previous_read and name != current_target.get():
+                print(f"Target: {name}" if name else "Target: none")
+                current_target.set(name)
+            previous_read = name
+        except OSError as e:
+            print(f"Target OCR failed: {e}")
+        next_read = max(next_read + TARGET_OCR_INTERVAL_SECONDS, time.monotonic())
+        await asyncio.to_thread(stop_event.wait, next_read - time.monotonic())
+
+
+def target_ocr_loop(stop_event):
+    """Read the target name from the screen every TARGET_OCR_INTERVAL_SECONDS
+    into current_target, until stop_event is set."""
+    asyncio.run(_target_ocr_async(stop_event))
+
+
+def start_background(target, name):
+    """Run target(stop_event) in a background thread.
+    Returns (thread, stop_event); call stop_event.set() to stop it."""
+    stop_event = threading.Event()
+    thread = threading.Thread(target=target, args=(stop_event,), name=name, daemon=True)
+    thread.start()
+    return thread, stop_event
+
+
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080  # no taskbar button
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.BringWindowToTop.argtypes = [wt.HWND]
+user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+
+
+def is_own_window(hwnd):
+    """True if hwnd belongs to this program (the overlay windows, the console)."""
+    if not hwnd:
+        return False
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
+def activate_window(hwnd):
+    """Bring hwnd to the front with keyboard focus. Windows only lets the
+    program that's in front do that, so borrow its input queue for a moment."""
+    if not hwnd:
+        return
+    front = user32.GetForegroundWindow()
+    front_thread = user32.GetWindowThreadProcessId(front, None) if front else 0
+    this_thread = ctypes.windll.kernel32.GetCurrentThreadId()
+    attached = bool(front_thread) and front_thread != this_thread and \
+        user32.AttachThreadInput(front_thread, this_thread, True)
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(front_thread, this_thread, False)
+user32.GetParent.restype = wt.HWND
+user32.GetParent.argtypes = [wt.HWND]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+
+
+def keyboard_input(flags, vk=0, scan=0):
+    inp = INPUT(type=INPUT_KEYBOARD)
+    inp.u.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+    return inp
+
+
+def send_inputs(inputs):
+    array = (INPUT * len(inputs))(*inputs)
+    if user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT)) != len(inputs):
+        print(f"SendInput failed (error {ctypes.GetLastError()})")
+
+
+def scan_code(vk):
+    return user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
+
+
+def key_event(vk, up=False):
+    """One key going down or up, sent as a hardware scan code (like Chrome
+    Remote Desktop does), which games that read the keyboard directly see."""
+    flags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if up else 0)
+    return keyboard_input(flags, vk=vk, scan=scan_code(vk))
+
+
+def tap_keys(modifiers, vk):
+    """Hold the modifier keys, press and release vk, release the modifiers,
+    with a short pause between events so games polling the keyboard see them."""
+    for event in ([key_event(m) for m in modifiers] + [key_event(vk), key_event(vk, up=True)]
+                  + [key_event(m, up=True) for m in reversed(modifiers)]):
+        send_inputs([event])
+        time.sleep(INVITE_KEY_DELAY_SECONDS)
+
+
+def type_text(text):
+    """Type text into the focused window key by key, using the scan codes of
+    the current keyboard layout. Characters not on the layout are sent as
+    Unicode instead (which some games ignore)."""
+    for char in text:
+        result = user32.VkKeyScanW(ord(char))
+        if result == -1:
+            unit = ord(char)
+            send_inputs([keyboard_input(KEYEVENTF_UNICODE, scan=unit),
+                         keyboard_input(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, scan=unit)])
+            time.sleep(INVITE_KEY_DELAY_SECONDS)
+            continue
+        vk, flags = result & 0xFF, (result >> 8) & 0xFF
+        modifiers = ([VK_SHIFT] if flags & 1 else []) + ([VK_CONTROL] if flags & 2 else []) \
+            + ([VK_MENU] if flags & 4 else [])
+        tap_keys(modifiers, vk)
+
+
+def press_key(vk):
+    """Press and release one key, as a hardware scan code."""
+    tap_keys([], vk)
+
+
+_typing_lock = threading.Lock()
+
+
+def message_lines(name):
+    """The lines INVITE_MESSAGES[name] types right now."""
+    message = INVITE_MESSAGES[name]
+    if "line_per_cp_name" in message:
+        template = message["line_per_cp_name"]
+        return [template.replace("{name}", n) for n in cp_names.get() if n]
+    return list(message.get("lines", []))
+
+
+def wait_for_keys_released(timeout=3.0):
+    """Wait until Shift, Ctrl and Alt are up, so a modifier key still being
+    held doesn't turn the typed Enter into Shift+Enter."""
+    end = time.monotonic() + timeout
+    while any(is_down(vk) for vk in (VK_SHIFT, VK_CONTROL, VK_MENU)):
+        if time.monotonic() > end:
+            break
+        time.sleep(0.02)
+
+
+def _wait_for_game_in_front(timeout=15.0):
+    """Wait until the game is the window in front (e.g. once the pointer has
+    left the overlay, which takes the front while you hover over it).
+    Returns False if it isn't within `timeout` seconds."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        game = game_window.get()
+        if game and user32.GetForegroundWindow() == game:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _type_message(name, lines):
+    delay = INVITE_MESSAGES[name]["delay_seconds"]
+    was_active, _ = clicker_state.snapshot()
+    clicker_state.pause()  # random clicks would move focus away from the chat
+    try:
+        wait_for_keys_released()
+        print(f"INVITE {name}: typing {len(lines)} line(s), {delay:g}s apart...")
+        for i, line in enumerate(lines):
+            if i:
+                time.sleep(delay)
+            if not _wait_for_game_in_front():
+                print(f"INVITE {name}: the game isn't in front - stopped, so the text "
+                      "doesn't go to another window.")
+                return
+            print(f"INVITE {name}: {line}")
+            if INVITE_OPEN_CHAT_WITH_ENTER:
+                press_key(VK_RETURN)
+                time.sleep(INVITE_CHAT_OPEN_DELAY_SECONDS)
+            type_text(line)
+            if INVITE_PRESS_ENTER:
+                press_key(VK_RETURN)
+        print(f"INVITE {name}: done.")
+    finally:
+        if was_active:
+            clicker_state.toggle()  # resume clicking
+        _typing_lock.release()
+
+
+def start_invite(name):
+    """Type INVITE_MESSAGES[name] in a background thread, unless a message
+    is already being typed."""
+    lines = message_lines(name)
+    if not lines:
+        if "line_per_cp_name" in INVITE_MESSAGES[name]:
+            print(f"INVITE {name}: no names saved - fill them in with EDIT CP.")
+        else:
+            print(f"INVITE {name}: no text set yet (INVITE_MESSAGES at the top of the file).")
+        return
+    if not _typing_lock.acquire(blocking=False):
+        print(f"INVITE {name}: still typing the previous message - ignored.")
+        return
+    threading.Thread(target=_type_message, args=(name, lines), name=f"invite-{name}",
+                     daemon=True).start()
+
+
+def invite_cp():
+    """INVITE CP overlay button."""
+    start_invite("CP")
+
+
+def invite_cq():
+    """INVITE CQ overlay button."""
+    start_invite("CQ")
+
+
+user32.GetForegroundWindow.restype = wt.HWND
+
+spam_on = threading.Event()  # set while SPAM is turned on
+spam_window = LatestValue()  # the window SPAM sends keys to
+spam_editor_open = threading.Event()  # set while the SPAMEDIT window is open
+SPAM_SLOTS = 10
+
+
+def spam_key_vk(key):
+    """Virtual-key code for a SPAMEDIT key: one character ("1", "q") or
+    F1-F12. None if it isn't a key we can press."""
+    key = key.strip()
+    m = re.fullmatch(r"[Ff]([1-9]|1[0-2])", key)
+    if m:
+        return 0x6F + int(m.group(1))  # VK_F1 = 0x70
+    if len(key) == 1:
+        code = user32.VkKeyScanW(ord(key))
+        if code != -1 and code & 0xFF != 0xFF:
+            return code & 0xFF
+    return None
+
+
+def parse_key_list(text):
+    """Keys typed for a minimized window: "1 2 3", "1,2,F1" or "1234567890"
+    (each character a key). Returns (virtual-key codes, all understood)."""
+    vks, ok = [], True
+    for token in re.split(r"[\s,;]+", text.strip()):
+        if not token:
+            continue
+        parts = [token] if re.fullmatch(r"[Ff]\d{1,2}", token) else list(token)
+        for part in parts:
+            vk = spam_key_vk(part)
+            if vk is None:
+                ok = False
+            else:
+                vks.append(vk)
+    return vks, ok
+
+
+def load_spam_settings():
+    """{"keys": [SPAM_SLOTS keys, "" = skipped], "interval_ms": int,
+    "windows": {character name: {"on": bool, "keys": "1 2 3"}}} - "windows"
+    are the keys spammed into each minimized game (set in SPAMEDIT)."""
+    settings = {"keys": list(SPAM_KEYS), "interval_ms": round(SPAM_INTERVAL_SECONDS * 1000),
+                "windows": {}}
+    try:
+        with open(SPAM_SETTINGS_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        keys = [str(k) for k in saved.get("keys", [])][:SPAM_SLOTS]
+        settings["keys"] = keys + [""] * (SPAM_SLOTS - len(keys))
+        settings["interval_ms"] = min(SPAM_MAX_INTERVAL_MS, max(
+            SPAM_MIN_INTERVAL_MS, int(saved.get("interval_ms", settings["interval_ms"]))))
+        windows = saved.get("windows", {})
+        if isinstance(windows, dict):
+            settings["windows"] = {str(name): {"on": bool(w.get("on")), "keys": str(w.get("keys", ""))}
+                                   for name, w in windows.items() if isinstance(w, dict)}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        print(f"SPAMEDIT: could not read {SPAM_SETTINGS_PATH} ({e}) - using the defaults.")
+    return settings
+
+
+def save_spam_settings(settings):
+    temp_path = SPAM_SETTINGS_PATH + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=1)
+    os.replace(temp_path, SPAM_SETTINGS_PATH)
+
+
+spam_settings = LatestValue()
+spam_settings.set(load_spam_settings())
+
+
+def spam():
+    """SPAM overlay button: turn key spamming on or off."""
+    if spam_on.is_set():
+        spam_on.clear()
+        print("SPAM: off.")
+    else:
+        # The overlay doesn't take focus, so the window in front is the game.
+        spam_window.set(game_hwnd())
+        spam_on.set()
+        settings = spam_settings.get()
+        print(f"SPAM: on - pressing {' '.join(k for k in settings['keys'] if k) or 'nothing'} "
+              f"every {settings['interval_ms']} ms.")
+
+
+autowalk_on = threading.Event()  # set while AUTOWALK is turned on
+autowalk_window = LatestValue()  # the window AUTOWALK walks in
+
+
+def autowalk():
+    """AUTOWALK overlay button: start or stop walking with AUTOWALK_KEYS."""
+    if autowalk_on.is_set():
+        autowalk_on.clear()
+        print("AUTOWALK: off.")
+    else:
+        roam_on.clear()  # both walk with the same keys
+        # The overlay doesn't take focus, so the window in front is the game.
+        autowalk_window.set(game_hwnd())
+        autowalk_on.set()
+        print(f"AUTOWALK: on - walking with {AUTOWALK_KEYS[0].upper()}.")
+
+
+def autowalk_loop(stop_event):
+    """While AUTOWALK is on: hold the current key of AUTOWALK_KEYS (W, then
+    A, then W again, ...). When you get a target, let go and wait at least
+    AUTOWALK_TARGET_PAUSE seconds - longer if the target is still there -
+    then walk on with the next key. Also lets go (without moving on to the
+    next key) while another window is in front, an overlay window is being
+    typed in, invites are being typed or a shop scan runs - and always on exit."""
+    keys = [user32.VkKeyScanW(ord(k)) & 0xFF for k in AUTOWALK_KEYS]
+    index = 0  # which key of AUTOWALK_KEYS we walk with
+    holding = None  # the key currently held down, if any
+    pause_until = None  # set while pausing for a target
+    try:
+        while not stop_event.is_set():
+            if not autowalk_on.is_set():
+                index, pause_until = 0, None  # next time, start again with W
+            else:
+                target = current_target.get()
+                now = time.monotonic()
+                if target and pause_until is None:
+                    pause_until = now + AUTOWALK_TARGET_PAUSE
+                    print(f"AUTOWALK: target {target} - pausing {AUTOWALK_TARGET_PAUSE:g} s")
+                elif pause_until is not None and not target and now >= pause_until:
+                    pause_until = None
+                    index = (index + 1) % len(keys)
+                    print(f"AUTOWALK: no target - walking with "
+                          f"{AUTOWALK_KEYS[index].upper()}")
+            want = None
+            if (autowalk_on.is_set() and pause_until is None and not overlay_input_open()
+                    and not _typing_lock.locked() and not scan_running.is_set()
+                    and user32.GetForegroundWindow() == autowalk_window.get()):
+                want = keys[index]
+            if want != holding:
+                if holding is not None:
+                    send_inputs([key_event(holding, up=True)])
+                if want is not None:
+                    send_inputs([key_event(want)])
+                holding = want
+            stop_event.wait(0.05)
+    finally:
+        for vk in keys:
+            send_inputs([key_event(vk, up=True)])
+        autowalk_on.clear()
+
+
+ress_on = threading.Event()  # set while A. RESS is turned on
+ress_window = LatestValue()  # the window A. RESS watches
+party_on = threading.Event()  # set while A. PARTY is turned on
+party_window = LatestValue()  # the window A. PARTY watches
+
+
+def auto_ress():
+    """A. RESS overlay button: start or stop accepting resurrections."""
+    if ress_on.is_set():
+        ress_on.clear()
+        print("A. RESS: off.")
+    else:
+        ress_window.set(game_hwnd())
+        ress_on.set()
+        print("A. RESS: on - will press OK on resurrection requests.")
+
+
+def auto_party():
+    """A. PARTY overlay button: start or stop accepting party invitations."""
+    if party_on.is_set():
+        party_on.clear()
+        print("A. PARTY: off.")
+    else:
+        party_window.set(game_hwnd())
+        party_on.set()
+        print("A. PARTY: on - will press OK on party invitations.")
+
+
+def _is_ok_green(r, g, b):
+    """A dialog's OK button: dark green, about (45, 59, 29)."""
+    return 45 <= g <= 85 and g >= r + 8 and g >= b + 10 and r <= 70
+
+
+def _is_cancel_red(r, g, b):
+    """A dialog's Cancel button: dark red, about (84, 37, 37)."""
+    return 65 <= r <= 120 and r >= g + 30 and r >= b + 30
+
+
+def find_dialog_ok(lines, pixel, is_question):
+    """Screen point of the green OK button of a game Yes/No dialog whose
+    question line matches is_question(text), or None. `lines` are OCR lines
+    (text, x0, y0, x1, y1) in screen coordinates; pixel(x, y) gives the
+    screen colour. OCR can't read the button labels, so the buttons are found
+    by colour below the question - and only trusted as a pair: a green button
+    with the red Cancel button right of it on the same row (grass or other
+    green things behind the dialog can't fake that)."""
+    question = next((ln for ln in lines if is_question(ln[0])), None)
+    if not question:
+        return None
+    _, qx0, _, qx1, qy1 = question
+    area = [(x, y) for y in range(qy1 + 10, qy1 + 140, 2) for x in range(qx0 - 80, qx1 + 80, 3)]
+    reds = [(x, y) for x, y in area if _is_cancel_red(*pixel(x, y))]
+    if len(reds) < 40:
+        return None
+    red_x = sum(x for x, _ in reds) // len(reds)
+    red_y = sum(y for _, y in reds) // len(reds)
+    greens = [(x, y) for x, y in area if abs(y - red_y) <= 12 and x < red_x - 40
+              and _is_ok_green(*pixel(x, y))]
+    if len(greens) < 40:
+        return None
+    return sum(x for x, _ in greens) // len(greens), sum(y for _, y in greens) // len(greens)
+
+
+def find_ress_ok(lines, pixel):
+    """OK of '... is attempting to do a resurrection ... XP. Accept?'."""
+    return find_dialog_ok(lines, pixel, lambda t: "resurrection" in compact(t))
+
+
+def _is_party_question(text):
+    """'Do you accept NAME's party invitation? ...' - OCR can garble 'party'
+    (seen: 'parW'), so it needs 'accept' and 'invitation', and other
+    invitations (clan, alliance, friend) don't count."""
+    c = compact(text)
+    return ("accept" in c and "invitation" in c
+            and not any(other in c for other in ("clan", "alliance", "friend")))
+
+
+def find_party_ok(lines, pixel):
+    """OK of 'Do you accept NAME's party invitation? (Item Distribution: ...)'."""
+    return find_dialog_ok(lines, pixel, _is_party_question)
+
+
+async def _ress_async(stop_event):
+    try:
+        engine = create_ocr_engine()
+    except ImportError:
+        print("A. RESS disabled: the OCR packages can't be loaded.")
+        return
+    watchers = [  # (toggle, its window, (area, anchor), finder, log name, what it accepts)
+        (ress_on, ress_window, (RESS_REGION, RESS_ANCHOR), find_ress_ok,
+         "A. RESS", "resurrection offered"),
+        (party_on, party_window, (PARTY_REGION, PARTY_ANCHOR), find_party_ok,
+         "A. PARTY", "party invitation"),
+    ]
+    while not stop_event.is_set():
+        front = user32.GetForegroundWindow()
+        clicked = False
+        for on, window, (area, anchor), find_ok, name, what in watchers:
+            if not on.is_set() or front != window.get():
+                continue
+            x0, y0, w, h = game_region(area, anchor, front)
+            lines = await ocr_region(engine, x0, y0, w, h, RESS_OCR_SCALE)
+            _, _, bgra = capture_region(x0, y0, w, h)
+
+            def pixel(x, y, x0=x0, y0=y0, w=w, h=h, bgra=bgra):
+                if not (x0 <= x < x0 + w and y0 <= y < y0 + h):
+                    return 0, 0, 0
+                i = ((y - y0) * w + (x - x0)) * 4
+                return bgra[i + 2], bgra[i + 1], bgra[i]
+
+            ok = find_ok(lines, pixel)
+            if ok:
+                print(f"{name}: {what} - pressing OK at {ok}.")
+                click(*ok)
+                clicked = True
+                break
+        wait = RESS_AFTER_CLICK_SECONDS if clicked else RESS_CHECK_SECONDS
+        await asyncio.to_thread(stop_event.wait, wait)
+
+
+def ress_loop(stop_event):
+    """While A. RESS / A. PARTY are on and the game is in front: press OK
+    whenever a resurrection offer / party invitation dialog shows up."""
+    try:
+        asyncio.run(_ress_async(stop_event))
+    finally:
+        ress_on.clear()
+        party_on.clear()
+
+
+VK_LCONTROL = 0xA2
+retaliate_on = threading.Event()  # set while RETALIATE is turned on
+retaliate_window = LatestValue()  # the window RETALIATE watches
+_RETALIATE_SAMPLES = [
+    ((i % 9) * 4 - 16, (i // 9) * 4 - 16, tuple(int(rgb[k:k + 2], 16) for k in (0, 2, 4)))
+    for i, rgb in enumerate(re.findall(".{6}", RETALIATE_ICON_TEMPLATE))]
+
+
+def retaliate():
+    """RETALIATE overlay button: start or stop watching for the attack icon."""
+    if retaliate_on.is_set():
+        retaliate_on.clear()
+        print("RETALIATE: off.")
+    else:
+        retaliate_window.set(game_hwnd())
+        retaliate_on.set()
+        print("RETALIATE: on - watching for the attack icon.")
+
+
+def _is_glow_pink(r, g, b):
+    """The attack icon's pink glow: strong red, green and blue about equal."""
+    return r >= 170 and r - g >= 35 and abs(g - b) <= 22 and g >= 90
+
+
+def find_attack_icon(bgra=None, width=None):
+    """Centre (x, y) on screen of the pink attack icon, or None.
+    1) find patches of its pink glow (4-pixel grid), 2) at each patch, compare
+    the picture inside with the saved one, a few pixels around, keep the best."""
+    gx, gy, gw, gh = game_client_rect(retaliate_window.get())
+    top, bottom = RETALIATE_MARGINS
+    rx, ry, w, h = gx, gy + top, gw, max(1, gh - top - bottom)
+    if bgra is None:
+        _, _, bgra = capture_region(rx, ry, w, h)
+        width, ox, oy = w, 0, 0
+    else:
+        ox, oy = rx, ry  # a full-screen picture: read the region out of it
+
+    def pixel(x, y):
+        i = ((oy + y) * width + ox + x) * 4
+        return bgra[i + 2], bgra[i + 1], bgra[i]
+
+    hits = [(x, y) for y in range(0, h, 4) for x in range(0, w, 4) if _is_glow_pink(*pixel(x, y))]
+    if len(hits) < 6:
+        return None
+    cells = {}
+    for x, y in hits:
+        cells.setdefault((x // 48, y // 48), []).append((x, y))
+    centres = set()
+    for (cx, cy), pts in cells.items():
+        if len(pts) < 4:
+            continue
+        mx, my = cx * 48 + 24, cy * 48 + 24
+        ring = [(x, y) for x, y in hits if abs(x - mx) <= 48 and abs(y - my) <= 48]
+        centres.add((sum(x for x, _ in ring) // len(ring) // 4 * 4,
+                     sum(y for _, y in ring) // len(ring) // 4 * 4))
+    best = None
+    for cx, cy in centres:
+        for dy in range(-10, 11, 2):
+            for dx in range(-10, 11, 2):
+                x0, y0 = cx + dx, cy + dy
+                if not (16 <= x0 < w - 16 and 16 <= y0 < h - 16):
+                    continue
+                diff = sum(abs(a - b) for sx, sy, ref in _RETALIATE_SAMPLES
+                           for a, b in zip(pixel(x0 + sx, y0 + sy), ref))
+                score = diff / (3 * len(_RETALIATE_SAMPLES))
+                if best is None or score < best[0]:
+                    best = (score, x0, y0)
+    if best is None or best[0] > RETALIATE_MATCH:
+        return None
+    return rx + best[1], ry + best[2]
+
+
+def retaliate_loop(stop_event):
+    """While RETALIATE is on and the game is in front: when the attack icon
+    shows up, click it RETALIATE_CLICKS times, hold left Ctrl and turn SPAM
+    on; once the icon has been gone RETALIATE_ICON_GONE_SECONDS, let go of
+    Ctrl and turn SPAM off, then keep watching."""
+    fighting = False
+    last_seen = 0.0
+
+    def stop_fighting(reason):
+        nonlocal fighting
+        send_inputs([key_event(VK_LCONTROL, up=True)])
+        spam_on.clear()
+        fighting = False
+        print(f"RETALIATE: {reason} - let go of Ctrl, SPAM off.")
+
+    try:
+        while not stop_event.is_set():
+            in_game = user32.GetForegroundWindow() == retaliate_window.get()
+            if not retaliate_on.is_set() or not in_game:
+                if fighting:
+                    stop_fighting("turned off" if not retaliate_on.is_set()
+                                  else "game not in front")
+                stop_event.wait(0.2)
+                continue
+            icon = find_attack_icon()
+            now = time.monotonic()
+            if icon:
+                last_seen = now
+                if not fighting:
+                    print(f"RETALIATE: attack icon at {icon} - clicking it, Ctrl + SPAM on.")
+                    for _ in range(RETALIATE_CLICKS):
+                        click(*icon)
+                        time.sleep(RETALIATE_CLICK_GAP)
+                    send_inputs([key_event(VK_LCONTROL)])
+                    spam_window.set(user32.GetForegroundWindow())
+                    spam_on.set()
+                    fighting = True
+            elif fighting and now - last_seen >= RETALIATE_ICON_GONE_SECONDS:
+                stop_fighting("attack icon gone")
+            stop_event.wait(RETALIATE_CHECK_SECONDS)
+    finally:
+        send_inputs([key_event(VK_LCONTROL, up=True)])
+        if fighting:
+            spam_on.clear()
+        retaliate_on.clear()
+
+
+MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0008, 0x0010
+roam_on = threading.Event()  # set while AUTO-ROAM is turned on
+roam_window = LatestValue()  # the window AUTO-ROAM moves in
+
+
+def auto_roam():
+    """AUTO-ROAM overlay button: start or stop wandering around here."""
+    if roam_on.is_set():
+        roam_on.clear()
+        print("AUTO-ROAM: off.")
+    else:
+        autowalk_on.clear()  # both walk with the same key
+        clicker_state.pause()  # random clicks would walk us elsewhere
+        roam_window.set(game_hwnd())
+        roam_on.set()
+        print(f"AUTO-ROAM: on - wandering within {ROAM_RADIUS_SECONDS:g} s of walking "
+              "of this spot. Press AUTO-ROAM again to stop.")
+
+
+def _roam_can_move():
+    """AUTO-ROAM moves only while it's on, you have no target, the game is in
+    front, and nothing else (typing, invites, a scan) is using the keyboard."""
+    return (roam_on.is_set() and not current_target.get() and not overlay_input_open()
+            and not _typing_lock.locked() and not scan_running.is_set()
+            and user32.GetForegroundWindow() == roam_window.get())
+
+
+def _turn_camera(degrees):
+    """Turn the camera by holding the right button and dragging sideways
+    (positive = to the right). Returns the degrees actually turned."""
+    pixels = int(round(degrees / ROAM_DEG_PER_PIXEL))
+    move_mouse(*ROAM_TURN_POINT)
+    time.sleep(0.05)
+    send_inputs([mouse_input(MOUSEEVENTF_RIGHTDOWN)])
+    moved = 0
+    try:
+        time.sleep(0.05)
+        while moved != pixels:
+            d = max(-20, min(20, pixels - moved))
+            send_inputs([mouse_input(MOUSEEVENTF_MOVE, d, 0)])  # relative move
+            moved += d
+            time.sleep(0.01)
+    finally:
+        send_inputs([mouse_input(MOUSEEVENTF_RIGHTUP)])
+    time.sleep(0.2)
+    return moved * ROAM_DEG_PER_PIXEL
+
+
+VIEW_REGION = (420, 90, 1240, 720)  # x, y, w, h: game world, clear of most panels
+VIEW_SCALE = 10  # compare the view shrunk 10x (averages out small moving things)
+VIEW_MAX_SHIFT = 12  # largest shift searched, in shrunk pixels (= 120 screen px)
+
+
+def view_gray(bgra=None, width=None):
+    """The game view (VIEW_REGION) shrunk VIEW_SCALE times, as grey bytes."""
+    x0, y0, w, h = VIEW_REGION
+    if bgra is None:
+        _, _, bgra = capture_region(x0, y0, w, h)
+        width, x0, y0 = w, 0, 0
+    s = VIEW_SCALE
+    out = bytearray()
+    for by in range(h // s):
+        for bx in range(w // s):
+            total = 0
+            for yy in range(y0 + by * s, y0 + by * s + s, 3):
+                i = (yy * width + x0 + bx * s) * 4
+                for xx in range(0, s * 4, 12):
+                    total += bgra[i + xx] + bgra[i + xx + 1] + bgra[i + xx + 2]
+            out.append(total // (3 * ((s + 2) // 3) ** 2))
+    return bytes(out)
+
+
+def match_views(start, now, max_shift=VIEW_MAX_SHIFT):
+    """How far the scene in `now` is shifted from `start` (same camera
+    direction): returns (sx, sy, difference) in shrunk pixels; sx > 0 = the
+    scene moved right, sy > 0 = it moved down. Lower difference = closer.
+    In testing: same spot ~0.1-1.3, after walking away 16-27."""
+    w, h = VIEW_REGION[2] // VIEW_SCALE, VIEW_REGION[3] // VIEW_SCALE
+    m = max_shift
+    best = None
+    for sy in range(-m, m + 1):
+        for sx in range(-m, m + 1):
+            total = count = 0
+            for y in range(max(0, sy), min(h, h + sy), 2):
+                row_s = (y - sy) * w - sx
+                row_n = y * w
+                for x in range(max(0, sx), min(w, w + sx), 2):
+                    total += abs(start[row_s + x] - now[row_n + x])
+                    count += 1
+            score = total / count
+            if best is None or score < best[2]:
+                best = (sx, sy, score)
+    return best
+
+
+def _plan_roam_step(x, y, heading):
+    """Pick (new heading, walk seconds) that keeps the walk inside the circle.
+    Prefers gentle turns; if nothing fits, heads back toward the start."""
+    for spread in (60, 120, 180):
+        for _ in range(15):
+            h = (heading + random.uniform(-spread, spread)) % 360
+            t = random.uniform(*ROAM_STEP_SECONDS)
+            nx = x + t * math.sin(math.radians(h))
+            ny = y + t * math.cos(math.radians(h))
+            if math.hypot(nx, ny) <= ROAM_RADIUS_SECONDS:
+                return h, t
+    home = math.degrees(math.atan2(-x, -y)) % 360
+    return home, max(0.5, min(ROAM_STEP_SECONDS[1], math.hypot(x, y)))
+
+
+class _RoamStopped(Exception):
+    pass
+
+
+class _Roam:
+    """One AUTO-ROAM session. Position (x = right, y = ahead of the starting
+    camera direction, in seconds of walking) is tracked by adding up camera
+    turns and walking time; the view screenshot from the start confirms when
+    it's really back in the middle."""
+
+    def __init__(self, vk):
+        self.vk = vk
+        self.x = self.y = 0.0
+        self.heading = 0.0  # camera direction; 0 = the direction at the start
+        self.take_start_screenshot()
+
+    def take_start_screenshot(self):
+        self.start_view = view_gray()
+        try:
+            with open(ROAM_START_SCREENSHOT, "wb") as f:
+                f.write(encode_png(*capture_screen()))
+        except OSError as e:
+            print(f"AUTO-ROAM: could not save {ROAM_START_SCREENSHOT}: {e}")
+        self.x = self.y = 0.0
+
+    def check(self):
+        """Stop if AUTO-ROAM was turned off (only its button does that).
+        Wait - without moving - while you have a target, the game isn't in
+        front, etc., and carry on afterwards."""
+        if not roam_on.is_set():
+            raise _RoamStopped("turned off")
+        target = current_target.get()
+        if target:
+            print(f"AUTO-ROAM: paused - target: {target}")
+        while not _roam_can_move():
+            if not roam_on.is_set():
+                raise _RoamStopped("turned off")
+            time.sleep(0.1)
+        if target:
+            print("AUTO-ROAM: no target any more - roaming again")
+
+    def face(self, heading):
+        self.check()
+        turn = ((heading - self.heading + 180) % 360) - 180
+        if abs(turn) >= 1:
+            self.heading = (self.heading + _turn_camera(turn)) % 360
+        return turn
+
+    def walk(self, seconds):
+        """Hold W for `seconds` (pausing if the game isn't in front)."""
+        walked = 0.0
+        while walked < seconds - 0.01:
+            self.check()
+            send_inputs([key_event(self.vk)])
+            start = time.monotonic()
+            try:
+                while time.monotonic() - start < seconds - walked and _roam_can_move():
+                    time.sleep(0.05)
+            finally:
+                send_inputs([key_event(self.vk, up=True)])
+            walked += time.monotonic() - start
+        self.x += walked * math.sin(math.radians(self.heading))
+        self.y += walked * math.cos(math.radians(self.heading))
+        return walked
+
+    def view_difference(self):
+        """Face the starting direction and compare the view with the start."""
+        self.face(0.0)
+        time.sleep(0.3)
+        return match_views(self.start_view, view_gray(), max_shift=3)[2]
+
+    def roam_step(self):
+        heading, seconds = _plan_roam_step(self.x, self.y, self.heading)
+        turn = self.face(heading)
+        walked = self.walk(seconds)
+        print(f"AUTO-ROAM: turned {turn:+.0f} deg, walked {walked:.1f} s -> "
+              f"{math.hypot(self.x, self.y):.1f} s from the middle")
+
+    def return_to_middle(self):
+        """Walk back by the counted turns and time, then make sure with the
+        start screenshot; search with short steps if the view doesn't match."""
+        dist = math.hypot(self.x, self.y)
+        if dist > 0.2:
+            self.face(math.degrees(math.atan2(-self.x, -self.y)) % 360)
+            self.walk(dist)
+        best = self.view_difference()
+        print(f"AUTO-ROAM: back in the middle? view difference {best:.1f} "
+              f"(match is {ROAM_VIEW_MATCH:g} or less)")
+        step = ROAM_PROBE_SECONDS
+        for _ in range(ROAM_PROBE_ROUNDS):
+            if best <= ROAM_VIEW_MATCH:
+                break
+            improved = False
+            for direction in (0, 90, 180, 270):
+                self.face(direction)
+                self.walk(step)
+                diff = self.view_difference()
+                if diff < best:
+                    print(f"AUTO-ROAM: closer - stepping {direction} deg: {diff:.1f}")
+                    best, improved = diff, True
+                    break
+                self.face((direction + 180) % 360)  # no better: step back
+                self.walk(step)
+            if not improved:
+                step /= 2
+        if best <= ROAM_VIEW_MATCH:
+            print(f"AUTO-ROAM: in the middle (view difference {best:.1f}).")
+        else:
+            print(f"AUTO-ROAM: couldn't match the start view (best {best:.1f}) - "
+                  "the crowd may have changed. Using this spot as the new middle.")
+            self.face(0.0)
+            self.take_start_screenshot()
+        self.x = self.y = 0.0
+
+
+def roam_loop(stop_event):
+    """While AUTO-ROAM is on: roam inside a circle of ROAM_RADIUS_SECONDS
+    around where it was turned on, returning to the middle (checked with the
+    start screenshot) every ROAM_CHECK_EVERY steps or if it ends up outside.
+    It pauses while you have a target and carries on when the target is gone;
+    only the AUTO-ROAM button turns it off."""
+    vk = user32.VkKeyScanW(ord(AUTOWALK_KEY)) & 0xFF
+    try:
+        while not stop_event.is_set():
+            if not roam_on.is_set():
+                stop_event.wait(0.1)
+                continue
+            try:
+                roam = _Roam(vk)
+                print(f"AUTO-ROAM: start view saved to {ROAM_START_SCREENSHOT}")
+                steps = 0
+                while not stop_event.is_set():
+                    roam.roam_step()
+                    steps += 1
+                    outside = math.hypot(roam.x, roam.y) > ROAM_RADIUS_SECONDS
+                    if outside or steps % ROAM_CHECK_EVERY == 0:
+                        roam.return_to_middle()
+            except _RoamStopped as e:
+                if roam_on.is_set():
+                    print(f"AUTO-ROAM: stopped - {e}.")
+                roam_on.clear()
+    finally:
+        send_inputs([key_event(vk, up=True)])
+        send_inputs([mouse_input(MOUSEEVENTF_RIGHTUP)])
+        roam_on.clear()
+
+
+def spam_loop(stop_event):
+    """While spam_on is set, press keys every interval_ms until stop_event
+    is set:
+     - in the game Spam was turned on in, the SPAMEDIT keys in order. While
+       that game is in front they're typed like a keyboard; while it's in
+       the background or minimized they're sent straight to its window (the
+       game takes them there too), so you can use other windows meanwhile;
+     - in every other game ticked in SPAMEDIT's "Other windows" (in the
+       background, minimized or in front), that character's own keys in order.
+    Holds off while an invite is being typed, while an overlay window with
+    text fields is open and while a shop scan runs."""
+    settings, keys, interval = None, [], SPAM_INTERVAL_SECONDS
+    index = 0
+    others = {}  # minimized game window -> [its keys, next index]
+    next_press = time.perf_counter()
+    target_ok, next_check = False, 0.0
+    while not stop_event.is_set():
+        if spam_settings.get() is not settings:  # changed in SPAMEDIT
+            settings = spam_settings.get()
+            keys = [(vk, [key_event(vk), key_event(vk, up=True)])
+                    for vk in map(spam_key_vk, settings["keys"]) if vk is not None]
+            interval = settings["interval_ms"] / 1000
+            index = 0
+            next_check = 0.0
+        target = spam_window.get()
+        now = time.perf_counter()
+        if spam_on.is_set() and now >= next_check:
+            # Only ever sent to game windows, never to whatever else.
+            next_check = now + 1.0
+            games = game_windows()
+            target_ok = bool(target) and target in games
+            if not target_ok and not _u32.IsWindow(target or 0):
+                print("SPAM: its game window closed - off.")
+                spam_on.clear()
+            # Which other games are ticked, with which keys (in the background,
+            # minimized or in front - each gets its own keys).
+            wanted = {}
+            for hwnd in games:
+                entry = settings["windows"].get(character_names.get(hwnd) or "")
+                if hwnd != target and entry and entry["on"]:
+                    vks, _ = parse_key_list(entry["keys"])
+                    if vks:
+                        wanted[hwnd] = vks
+            others = {h: [vks, others[h][1] if h in others and others[h][0] == vks else 0]
+                      for h, vks in wanted.items()}
+        if (not spam_on.is_set() or not (target_ok and keys or others) or _typing_lock.locked()
+                or overlay_input_open() or scan_running.is_set()):
+            time.sleep(0.02)
+            next_press = time.perf_counter()
+            continue
+        posts = []  # (window, key) to send straight to windows in the background
+        front = user32.GetForegroundWindow()
+        if target_ok and keys:
+            vk, events = keys[index % len(keys)]
+            index = (index + 1) % len(keys)
+            if front == target:
+                send_inputs(events)
+            else:
+                posts.append((target, vk))
+        for hwnd, state in others.items():
+            vks, i = state
+            if hwnd == front:  # you switched to it: type its keys like a keyboard
+                send_inputs([key_event(vks[i % len(vks)]), key_event(vks[i % len(vks)], up=True)])
+            else:
+                posts.append((hwnd, vks[i % len(vks)]))
+            state[1] = (i + 1) % len(vks)
+        if posts:
+            post_keys(posts)
+        next_press = max(next_press + interval, time.perf_counter())
+        wait_until(next_press)
+    spam_on.clear()
+
+_post_message = ctypes.WinDLL("user32").PostMessageW
+_post_message.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+_post_message.restype = wt.BOOL
+
+
+def post_keys(presses):
+    """Press and release keys in windows that aren't in front (or are
+    minimized) by sending them the key messages directly. presses is
+    [(window, virtual-key code)]; all go down together, then up."""
+    for hwnd, vk in presses:
+        _post_message(hwnd, 0x0100, vk, 1 | (scan_code(vk) << 16))  # WM_KEYDOWN
+    time.sleep(0.02)  # held a moment, so the game sees it down in at least one frame
+    for hwnd, vk in presses:
+        _post_message(hwnd, 0x0101, vk, 1 | (scan_code(vk) << 16) | (3 << 30))  # WM_KEYUP
+
+
+def wait_until(deadline):
+    """Wait until time.perf_counter() reaches deadline. Windows can't sleep
+    for less than about 0.5 ms, so the last 2 ms are timed by checking the
+    clock in a loop (this keeps one CPU core busy while SPAM runs)."""
+    while True:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            return
+        if remaining > 0.002:
+            time.sleep(remaining - 0.002)
+
+
+# --- SCAN SHOPS: read every Sell private store on screen ----------------------
+# Steps per shop: find its "<Private Store - Sell>" header with OCR, hover a
+# little under the owner's name and double-click to open the store, hover
+# every item and read its tooltip, then close the store with its X.
+# The only clicks are that double-click and the X. It never buys.
+
+scan_running = threading.Event()  # set while a scan runs
+scan_stop = threading.Event()  # set to ask the scan to stop
+scan_status = LatestValue()  # one-line status for the scan window
+_scan_results_lock = threading.Lock()
+_scan_results = []  # dicts: owner, name, qty, unit, total, verified, match
+
+
+class ScanAborted(Exception):
+    pass
+
+
+def scan_results():
+    with _scan_results_lock:
+        return list(_scan_results)
+
+
+def move_mouse(x, y):
+    """Move the mouse to (x, y) without clicking."""
+    vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    send_inputs([mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                             ((x - vx) * 65535) // (vw - 1), ((y - vy) * 65535) // (vh - 1))])
+
+
+class _ScanMouse:
+    """Moves and clicks for the scan, and notices when you grab the mouse:
+    if the pointer isn't where the scan left it, the scan stops."""
+
+    def __init__(self):
+        self.expected = None
+
+    def check(self):
+        if scan_stop.is_set():
+            raise ScanAborted("stopped")
+        if self.expected:
+            x, y = cursor_pos()
+            if abs(x - self.expected[0]) > 25 or abs(y - self.expected[1]) > 25:
+                raise ScanAborted("you moved the mouse")
+
+    def _check_point(self, x, y):
+        for ox, oy, ow, oh in overlay_rects.get() or []:
+            if ox <= x < ox + ow and oy <= y < oy + oh:
+                raise ScanAborted("an overlay window is covering the game there - move it aside")
+
+    def move(self, x, y):
+        self.check()
+        self._check_point(x, y)
+        move_mouse(x, y)
+        self.expected = (x, y)
+
+    def click(self, x, y):
+        self.check()
+        self._check_point(x, y)
+        click(x, y)
+        self.expected = (x, y)
+
+    def double_click(self, x, y):
+        self.move(x, y)
+        for _ in range(2):
+            send_inputs([mouse_input(MOUSEEVENTF_LEFTDOWN)])
+            time.sleep(0.03)
+            send_inputs([mouse_input(MOUSEEVENTF_LEFTUP)])
+            time.sleep(0.08)
+
+
+async def _read_screen(engine):
+    shot = capture_screen()
+    return shot, await ocr_boxes(engine, *shot)
+
+
+def _store_headers(lines):
+    """'<Private Store - Sell/Buy>' signs above players (not window titles)."""
+    return [ln for ln in lines if "privatestore" in compact(ln[0]) and "(" not in ln[0]]
+
+
+def _is_sell_header(line):
+    return "sel" in line[0].lower() or "ell" in line[0].lower()
+
+
+def _owner_hover_point(header, lines):
+    """A little under the shop owner's name. The name is the first text 18-90
+    px below the header (closer lines are the shop's own message). If OCR
+    can't read the name (e.g. a targeted name in brackets), use the sign's
+    fixed size: 76 px below the header with a message line, 60 px without."""
+    _, x0, _, x1, y1 = header
+    cx = (x0 + x1) // 2
+    near = [ln for ln in lines if ln[1] < cx + 90 and ln[3] > cx - 90]
+    names = sorted((ln for ln in near if 18 <= ln[2] - y1 <= 90), key=lambda ln: ln[2])
+    if names:
+        return (names[0][1] + names[0][3]) // 2, names[0][4] + 20
+    has_message = any(0 <= ln[2] - y1 < 18 for ln in near)
+    return cx, y1 + (76 if has_message else 60)
+
+
+def _store_window_title(lines):
+    """The open store window's title line, e.g. 'Private Store(Sell) - NAME'."""
+    return next((ln for ln in lines if "privatestore(" in ln[0].lower().replace(" ", "")), None)
+
+
+def _close_button(bgra, width, title):
+    """The window's grey X: 225-255 px right of the title's centre (the
+    brighter icon left of it toggles the inventory)."""
+    _, x0, y0, x1, y1 = title
+    xc, yc = (x0 + x1) // 2, (y0 + y1) // 2
+    cols = [x for x in range(xc + 225, min(width, xc + 256))
+            if max(min(bgra[(y * width + x) * 4:(y * width + x) * 4 + 3])
+                   for y in range(yc - 8, yc + 9)) > 80]
+    return ((cols[0] + cols[-1]) // 2, yc) if len(cols) >= 6 else None
+
+
+def _slot_has_item(bgra, width, x0, y0, size=28):
+    """Empty slots are near-black; an item icon is bright and colourful."""
+    total = bright = 0
+    for y in range(y0 + 4, y0 + size, 2):
+        for x in range(x0 + 4, x0 + size, 2):
+            i = (y * width + x) * 4
+            total += 1
+            bright += max(bgra[i], bgra[i + 1], bgra[i + 2]) > 70
+    return bright / total > 0.25
+
+
+def name_matches(name, search):
+    """Loose match, since OCR can get a letter wrong ('Einhasadls')."""
+    a, b = compact(name), compact(search)
+    if not a or not b:
+        return False
+    return b in a or difflib.SequenceMatcher(None, a, b).ratio() >= SCAN_NAME_MATCH
+
+
+async def _close_store_window(engine, mouse):
+    """Close the open store window, if any. Returns True when none is open."""
+    (width, _, bgra), lines = await _read_screen(engine)
+    title = _store_window_title(lines)
+    if not title:
+        return True
+    point = _close_button(bgra, width, title)
+    if not point:
+        return False
+    mouse.click(*point)
+    await asyncio.sleep(0.8)
+    _, lines = await _read_screen(engine)
+    return _store_window_title(lines) is None
+
+
+async def _read_item(engine, mouse, cx, cy):
+    """Hover an item slot and read its tooltip (enlarged and whitened)."""
+    mouse.move(cx, cy)
+    await asyncio.sleep(0.7)
+    width, height = screen_size()
+    x0, y0 = max(0, cx - 40), max(0, cy - 460)
+    lines = await ocr_region(engine, x0, y0, min(width, cx + 380) - x0, cy - y0,
+                             SCAN_TOOLTIP_SCALE, whiten_text=True)
+    return parse_item_tooltip(lines)
+
+
+def _record(result):
+    with _scan_results_lock:
+        _scan_results.append(result)
+    new_file = not os.path.exists(SCAN_RESULTS_PATH)
+    try:
+        with open(SCAN_RESULTS_PATH, "a", encoding="utf-8", newline="") as f:
+            if new_file:
+                f.write("time,owner,item,quantity,unit_price,total_price,verified\n")
+            name = result["name"].replace('"', "'")
+            f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")},{result["owner"]},"{name}",'
+                    f'{result["qty"]},{result["unit"]},{result["total"]},{result["verified"]}\n')
+    except OSError as e:
+        print(f"SCAN: could not write {SCAN_RESULTS_PATH}: {e}")
+
+
+async def _scan_store(engine, mouse, owner, search):
+    """Read every item in the open store. Returns True if one matches search."""
+    (width, _, bgra), lines = await _read_screen(engine)
+    title = _store_window_title(lines)
+    labels = sorted((ln for ln in lines if title and "sale" in ln[0].lower()
+                     and 0 < ln[2] - title[4] < 60), key=lambda ln: ln[1])
+    if not labels:
+        print(f"SCAN: {owner}: item list not found in the store window")
+        return False
+    gx, gy = labels[0][1] + 1, labels[0][4] + 12  # top-left of the first slot
+    for row in range(SCAN_SLOT_ROWS):
+        for col in range(SCAN_SLOT_COLS):
+            x0, y0 = int(gx + col * SCAN_SLOT_PITCH), int(gy + row * SCAN_SLOT_PITCH)
+            if not _slot_has_item(bgra, width, x0, y0):
+                continue
+            item = await _read_item(engine, mouse, x0 + 16, y0 + 16)
+            if not item:
+                print(f"SCAN: {owner}: could not read the item at slot {row + 1},{col + 1}")
+                continue
+            item["owner"] = owner
+            item["match"] = bool(search) and name_matches(item["name"], search)
+            _record(item)
+            mark = "✓" if item["verified"] else "~"
+            print(f"SCAN: {owner}: {item['name']} x{item['qty']} @ {item['unit']:,} "
+                  f"(total {item['total']:,}) {mark}")
+            if item["match"]:
+                return True
+    return False
+
+
+async def _scan_shops(search):
+    try:
+        engine = create_ocr_engine()
+    except ImportError:
+        scan_status.set("OCR is not installed (winrt packages)")
+        return
+    mouse = _ScanMouse()
+    if not await _close_store_window(engine, mouse):
+        scan_status.set("A store window is open and couldn't be closed")
+        return
+    _, lines = await _read_screen(engine)
+    sells = [hd for hd in _store_headers(lines) if _is_sell_header(hd)]
+    print(f"SCAN: {len(sells)} sell shop(s) on screen" + (f", looking for {search!r}" if search else ""))
+    for n, header in enumerate(sells, 1):
+        scan_status.set(f"Shop {n}/{len(sells)}: opening…")
+        # Players shift a little; find this header again near where it was.
+        _, lines = await _read_screen(engine)
+        near = [hd for hd in _store_headers(lines)
+                if abs(hd[1] - header[1]) < 40 and abs(hd[2] - header[2]) < 40]
+        if not near:
+            continue
+        point = _owner_hover_point(near[0], lines)
+        if in_excluded_region(*point):
+            print(f"SCAN: shop {n} is behind an interface panel - skipped")
+            continue
+        mouse.move(*point)
+        await asyncio.sleep(0.7)  # let the hover bubble appear
+        mouse.double_click(*point)
+        title = None
+        for _ in range(5):  # the character may walk to the shop first
+            await asyncio.sleep(0.8)
+            _, lines = await _read_screen(engine)
+            title = _store_window_title(lines)
+            if title:
+                break
+        if not title:
+            print(f"SCAN: shop {n} did not open - skipped")
+            continue
+        owner = title[0].split("-", 1)[-1].strip()
+        if "sell" not in title[0].lower():
+            await _close_store_window(engine, mouse)
+            continue
+        scan_status.set(f"Shop {n}/{len(sells)}: reading {owner}…")
+        if await _scan_store(engine, mouse, owner, search):
+            scan_status.set(f"FOUND at {owner} - store left open")
+            return
+        if not await _close_store_window(engine, mouse):
+            scan_status.set(f"Couldn't close {owner}'s store - stopped")
+            return
+    count = len(scan_results())
+    scan_status.set(f"Done: {len(sells)} shop(s), {count} item(s)"
+                    + (f" - {search!r} not found" if search else ""))
+
+
+def _scan_thread(search):
+    was_active, _ = clicker_state.snapshot()
+    clicker_state.pause()  # random clicks would close store windows
+    saved = cursor_pos()
+    try:
+        asyncio.run(_scan_shops(search))
+    except ScanAborted as e:
+        scan_status.set(f"Stopped: {e}")
+        print(f"SCAN: stopped ({e})")
+    except Exception as e:  # keep the overlay alive whatever happens
+        scan_status.set(f"Error: {e}")
+        traceback.print_exc()
+    finally:
+        if not (scan_status.get() or "").startswith("FOUND"):
+            move_mouse(*saved)
+        if was_active:
+            clicker_state.toggle()
+        scan_running.clear()
+
+
+def start_scan(search):
+    """Scan the Sell shops on screen in a background thread."""
+    if scan_running.is_set():
+        return
+    if _typing_lock.locked():
+        scan_status.set("Wait for the invites to finish typing")
+        return
+    with _scan_results_lock:
+        _scan_results.clear()
+    scan_stop.clear()
+    scan_running.set()
+    scan_status.set("Starting…")
+    threading.Thread(target=_scan_thread, args=(search,), name="scan-shops", daemon=True).start()
+
+
+class NamesEditor:
+    """Second overlay window with CP_NAME_SLOTS numbered name fields.
+    Each field is saved to CP_NAMES_PATH and cp_names as soon as it changes,
+    so every position can be edited on its own at any time. Clicking pauses
+    while it's open so clicks don't pull focus away from the fields."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        o = overlay
+        was_active, _ = clicker_state.snapshot()
+        self._resume_clicker = was_active
+        clicker_state.pause()
+        names_editor_open.set()
+
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Edit CP")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        self._theme = ScaledTheme(o, layout_value("cp", OVERLAY_SCALE))
+        self._build()
+        self._grip = ResizeGrip(top, self._theme, lambda: self._theme.scale, self._rescale,
+                                "cp", OVERLAY_SCALE_RANGE, step=0.05, proportional=True)
+
+        # Open just right of the main overlay, and take keyboard focus.
+        root = o.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        top.after(50, self._focus)
+
+    def _rescale(self, scale):
+        self._theme.scale = scale
+        for child in self.window.winfo_children():
+            if child is not self._grip.widget:
+                child.destroy()
+        self._build()
+        self._grip.restyle(self._theme)
+
+    def _build(self):
+        o, top = self._theme, self.window
+        o._header(top, "Edit CP", self.close)
+
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        body.columnconfigure(1, weight=1)
+        self._vars = []
+        self._entries = []
+        for i, name in enumerate(cp_names.get()):
+            tk.Label(body, text=f"{i + 1}", bg=o.BG, fg=o.GOLD, width=2, anchor="w",
+                     font=(o.TITLE_FONT, o._font(10)[1])).grid(row=i, column=0, sticky="w",
+                                                               pady=o._px(2))
+            var = tk.StringVar(value=name)
+            entry = tk.Entry(body, textvariable=var, bg=o.FIELD, fg=o.TEXT,
+                             insertbackground=o.GOLD, relief="flat", highlightthickness=1,
+                             highlightbackground=o.BUTTON_BORDER, highlightcolor=o.GOLD,
+                             font=o._font(10), width=22)
+            entry.grid(row=i, column=1, sticky="ew", pady=o._px(2), ipady=o._px(3))
+            clear = o._close_label(body, lambda v=var, e=entry: (v.set(""), e.focus_set()))
+            clear.configure(bg=o.BG)
+            clear.grid(row=i, column=2, padx=(o._px(2), 0))
+            # Enter moves to the next position; Escape closes the editor.
+            entry.bind("<Return>", lambda _e, n=i: self._focus_slot(n + 1))
+            entry.bind("<Escape>", lambda _e: self.close())
+            var.trace_add("write", lambda *_a, n=i: self._slot_changed(n))
+            self._vars.append(var)
+            self._entries.append(entry)
+
+        tk.Label(top, text="Changes save automatically", bg=o.BG, fg=o.DIM,
+                 font=o._font(8)).pack()
+        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
+        o._button(buttons, "Done", self.close).pack(fill="x")
+
+    def _focus(self):
+        self.window.focus_force()
+        self._entries[0].focus_set()
+
+    def _focus_slot(self, index):
+        entry = self._entries[index % len(self._entries)]
+        entry.focus_set()
+        entry.icursor("end")
+
+    def lift(self):
+        self.window.lift()
+        self._focus()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def _slot_changed(self, index):
+        names = list(cp_names.get())
+        names[index] = self._vars[index].get().strip()
+        cp_names.set(names)
+        try:
+            save_names(CP_NAMES_PATH, names)
+        except OSError as e:
+            print(f"EDIT CP: could not save position {index + 1}: {e}")
+
+    def close(self):
+        names = cp_names.get()
+        filled = [f"{i + 1}={n}" for i, n in enumerate(names) if n]
+        print(f"EDIT CP: {len(filled)} name(s) set: {', '.join(filled) or 'none'}")
+        names_editor_open.clear()
+        if self._resume_clicker:
+            clicker_state.toggle()
+        self.window.destroy()
+        self._on_close()
+
+
+class SpamEditor:
+    """SPAMEDIT window: the SPAM_SLOTS keys SPAM presses in order (one
+    character, or F1-F12; empty = skipped) and the time between presses.
+    Changes are used and saved to SPAM_SETTINGS_PATH as you type; a field
+    turns red while it holds something that can't be used."""
+
+    def __init__(self, overlay, on_close):
+        o = self._o = overlay
+        self._on_close = on_close
+        spam_editor_open.set()  # SPAM pauses while you type here
+
+        top = self.window = tk.Toplevel(o.root)
+        top.title("SpamEdit")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("spam", OVERLAY_SCALE))
+        self._build()
+        self._grip = ResizeGrip(top, self._o, lambda: self._o.scale, self._rescale,
+                                "spam", OVERLAY_SCALE_RANGE, step=0.05, proportional=True)
+
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        top.after(50, lambda: (top.focus_force(), self._focus(0)))
+
+    def _rescale(self, scale):
+        self._o.scale = scale
+        for child in self.window.winfo_children():
+            if child is not self._grip.widget:
+                child.destroy()
+        self._build()
+        self._grip.restyle(self._o)
+
+    def _build(self):
+        o, top = self._o, self.window
+        o._header(top, "SpamEdit", self.close)
+
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        tk.Label(body, text="Keys, pressed in this order", bg=o.BG, fg=o.LABEL,
+                 font=o._font(9)).pack(anchor="w")
+        grid = tk.Frame(body, bg=o.BG)
+        grid.pack(anchor="w", pady=(o._px(2), o._px(8)))
+        settings = spam_settings.get()
+        self._entries = []
+        self._key_vars = []
+        per_row = 5
+        for i, key in enumerate(settings["keys"]):
+            cell = tk.Frame(grid, bg=o.BG)
+            cell.grid(row=i // per_row, column=i % per_row, padx=(0, o._px(4)), pady=o._px(2))
+            tk.Label(cell, text=str(i + 1), bg=o.BG, fg=o.DIM, font=o._font(8)).pack()
+            var = tk.StringVar(value=key)
+            entry = self._entry(cell, var, width=4)
+            entry.pack(ipady=o._px(3))
+            var.trace_add("write", lambda *_a: self._changed())
+            entry.bind("<Return>", lambda _e, n=i: self._focus(n + 1))
+            self._key_vars.append(var)
+            self._entries.append(entry)
+
+        tk.Label(body, text="Time between keys (ms)", bg=o.BG, fg=o.LABEL,
+                 font=o._font(9)).pack(anchor="w")
+        speed = tk.Frame(body, bg=o.BG)
+        speed.pack(fill="x", pady=(o._px(2), 0))
+        self._interval_var = tk.StringVar(value=str(settings["interval_ms"]))
+        self._interval_entry = self._entry(speed, self._interval_var, width=7)
+        self._interval_entry.pack(side="left", ipady=o._px(3))
+        self._interval_var.trace_add("write", lambda *_a: self._changed())
+        self._rate = tk.Label(speed, text="", bg=o.BG, fg=o.GOLD, font=o._font(9))
+        self._rate.pack(side="left", padx=(o._px(8), 0))
+
+        # Keys for each other game while it's minimized (Spam must be on).
+        tk.Label(body, text="Other windows (while Spam is on)", bg=o.BG, fg=o.LABEL,
+                 font=o._font(9)).pack(anchor="w", pady=(o._px(10), 0))
+        panel = tk.Frame(body, bg=o.FIELD, padx=o._px(8), pady=o._px(6),
+                         highlightthickness=1, highlightbackground=o.FIELD_BORDER)
+        panel.pack(fill="x", pady=(o._px(2), 0))
+        panel.columnconfigure(2, weight=1)
+        self._window_rows = []  # [(character name, on var, keys var, entry)]
+        saved = settings.get("windows", {})
+        names = [character_names.get(h) for h in game_windows()]
+        for n, name in enumerate(names):
+            entry_saved = saved.get(name or "", {"on": False, "keys": "1234567890"})
+            on = tk.BooleanVar(value=entry_saved["on"])
+            check = tk.Checkbutton(panel, variable=on, bg=o.FIELD, activebackground=o.FIELD,
+                                   selectcolor=o.BG, fg=o.TEXT, bd=0, highlightthickness=0,
+                                   command=self._changed, state="normal" if name else "disabled")
+            check.grid(row=n, column=0, sticky="w")
+            tk.Label(panel, text=name or f"Game {n + 1} (name not read yet)", bg=o.FIELD,
+                     fg=o.TEXT if name else o.DIM, font=o._font(9), anchor="w").grid(
+                row=n, column=1, sticky="w", padx=(0, o._px(8)))
+            keys_var = tk.StringVar(value=entry_saved["keys"])
+            entry = self._entry(panel, keys_var, width=14)
+            entry.configure(justify="left", state="normal" if name else "disabled")
+            entry.grid(row=n, column=2, sticky="ew", pady=o._px(2), ipady=o._px(2))
+            keys_var.trace_add("write", lambda *_a: self._changed())
+            if name:
+                self._window_rows.append((name, on, keys_var, entry))
+        if not names:
+            tk.Label(panel, text="No Lineage II windows open", bg=o.FIELD, fg=o.DIM,
+                     font=o._font(9)).grid(row=0, column=0, columnspan=3, sticky="w")
+        tk.Label(body, text="Tick a character and type its keys, e.g. 1234567890 or 1 2 F1. "
+                            "They're pressed in that game while Spam is on - in the background, minimized or in front. "
+                            "A name shows once that game has been in front.",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
+                 justify="left").pack(anchor="w", pady=(o._px(3), 0))
+
+        tk.Label(top, text=f"1 character or F1-F12  •  {SPAM_MIN_INTERVAL_MS}-"
+                           f"{SPAM_MAX_INTERVAL_MS} ms  •  saves automatically",
+                 bg=o.BG, fg=o.DIM, font=o._font(8)).pack(padx=o._px(12))
+        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
+        o._button(buttons, "Done", self.close).pack(fill="x")
+        self._changed()
+
+    def _entry(self, parent, var, width):
+        o = self._o
+        return tk.Entry(parent, textvariable=var, bg=o.FIELD, fg=o.TEXT, justify="center",
+                        insertbackground=o.GOLD, relief="flat", highlightthickness=1,
+                        highlightbackground=o.BUTTON_BORDER, highlightcolor=o.GOLD,
+                        font=o._font(10), width=width)
+
+    def _focus(self, index):
+        entry = self._entries[index % len(self._entries)]
+        entry.focus_set()
+        entry.select_range(0, "end")
+
+    def _changed(self):
+        o = self._o
+        keys = []
+        for var, entry in zip(self._key_vars, self._entries):
+            key = var.get().strip()
+            ok = key == "" or spam_key_vk(key) is not None
+            entry.configure(fg=o.TEXT if ok else o.RED)
+            keys.append(key.upper() if ok and len(key) > 1 else key if ok else "")
+        try:
+            interval = int(self._interval_var.get().strip())
+            ok = SPAM_MIN_INTERVAL_MS <= interval <= SPAM_MAX_INTERVAL_MS
+        except ValueError:
+            interval, ok = None, False
+        self._interval_entry.configure(fg=o.TEXT if ok else o.RED)
+        if not ok:
+            interval = spam_settings.get()["interval_ms"]
+        self._rate.configure(text=f"= {1000 / interval:.4g} keys a second")
+        # Characters not open now keep what was saved for them.
+        windows = dict(spam_settings.get().get("windows", {}))
+        for name, on, keys_var, entry in getattr(self, "_window_rows", []):
+            vks, ok = parse_key_list(keys_var.get())
+            entry.configure(fg=o.TEXT if ok else o.RED)
+            windows[name] = {"on": bool(on.get()), "keys": keys_var.get().strip()}
+        settings = {"keys": keys, "interval_ms": interval, "windows": windows}
+        if settings != spam_settings.get():
+            spam_settings.set(settings)
+            try:
+                save_spam_settings(settings)
+            except OSError as e:
+                print(f"SPAMEDIT: could not save the settings: {e}")
+
+    def lift(self):
+        self.window.lift()
+        self.window.focus_force()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        settings = spam_settings.get()
+        print(f"SPAMEDIT: keys {' '.join(k for k in settings['keys'] if k) or 'none'}, "
+              f"every {settings['interval_ms']} ms.")
+        spam_editor_open.clear()
+        self.window.destroy()
+        self._on_close()
+
+
+# --- License ------------------------------------------------------------------
+# A key is 12 bytes in base32 (20 letters/digits, shown in groups of 5):
+# 2 bytes = expiry (days after LICENSE_EPOCH), 10 bytes = signature of
+# "MACHINE-ID|expiry" with LICENSE_SECRET. So a key only works on the PC it
+# was made for, and its expiry can't be changed without breaking it.
+
+license_expiry = LatestValue()  # datetime.date the current license runs out
+
+
+def machine_id():
+    """This PC's ID for licensing, e.g. '3F2A-91C0-7B4D' (from Windows'
+    MachineGuid, hashed - stays the same across restarts and reinstalls of
+    this program)."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                            0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            guid = winreg.QueryValueEx(key, "MachineGuid")[0]
+    except OSError:
+        guid = os.environ.get("COMPUTERNAME", "unknown")
+    digest = hashlib.sha256(f"l2helper:{guid}".encode()).hexdigest()[:12].upper()
+    return "-".join(digest[i:i + 4] for i in range(0, 12, 4))
+
+
+def _license_signature(mid, expiry_days):
+    return hmac.new(LICENSE_SECRET, f"{mid}|{expiry_days}".encode(), hashlib.sha256).digest()[:10]
+
+
+def license_expiry_date(key, mid):
+    """The expiry date in `key` if it's a genuine key for machine `mid`,
+    else None (wrong PC, typo, or made up)."""
+    letters = re.sub(r"[^A-Z2-7]", "", key.upper())
+    try:
+        data = base64.b32decode(letters + "=" * (-len(letters) % 8))
+    except ValueError:
+        return None
+    if len(data) != 12 or base64.b32encode(data).decode().rstrip("=") != letters:
+        return None  # wrong length, or spare bits in the last letter changed
+    days = int.from_bytes(data[:2], "big")
+    if not hmac.compare_digest(data[2:], _license_signature(mid, days)):
+        return None
+    return LICENSE_EPOCH + datetime.timedelta(days=days)
+
+
+def _read_license_file():
+    """(key, last date the program was used) from LICENSE_PATH, or (None, None)."""
+    try:
+        with open(LICENSE_PATH, encoding="utf-8") as f:
+            parts = f.read().split()
+    except OSError:
+        return None, None
+    key = parts[0] if parts else None
+    try:
+        last_seen = datetime.date.fromisoformat(parts[1]) if len(parts) > 1 else None
+    except ValueError:
+        last_seen = None
+    return key, last_seen
+
+
+def _write_license_file(key, last_seen):
+    try:
+        with open(LICENSE_PATH, "w", encoding="utf-8") as f:
+            f.write(f"{key}\n{last_seen.isoformat()}\n")
+    except OSError as e:
+        print(f"LICENSE: could not save {LICENSE_PATH}: {e}")
+
+
+def check_license(key=None):
+    """Check `key` (or the saved one). Returns (expiry date or None, message).
+    A good key is saved with today's date; using the program with the clock
+    turned back more than a day before that is refused."""
+    saved_key, last_seen = _read_license_file()
+    key = key or saved_key
+    if not key:
+        return None, "Enter your license key."
+    expiry = license_expiry_date(key, machine_id())
+    if not expiry:
+        return None, "That key isn't valid for this PC. Check it, or ask for a new one."
+    today = datetime.date.today()
+    if last_seen and today < last_seen - datetime.timedelta(days=1):
+        return None, "Your PC's date looks wrong (earlier than your last use). Fix the clock."
+    if today > expiry:
+        return None, f"Your license expired on {expiry:%d %b %Y}. Enter a new key."
+    _write_license_file(key.strip().upper(), max(today, last_seen or today))
+    license_expiry.set(expiry)
+    return expiry, f"Licensed until {expiry:%d %b %Y}."
+
+
+class ScanWindow:
+    """SCAN SHOPS window: optional item to look for, Scan / Stop buttons, the
+    scan's status, and every item read (gold = matches the search; the mark
+    is ✓ when the price digits confirmed the words, ~ when only the words
+    were readable). Results are also saved to SCAN_RESULTS_PATH."""
+
+    def __init__(self, overlay, on_close):
+        self._on_close = on_close
+        self._shown = -1
+        o = self._o = overlay
+
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Scan Shops")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+
+        o._header(top, "Scan shops", self.close)
+
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="Look for item (optional)", bg=o.BG, fg=o.DIM,
+                 font=o._font(8)).pack(anchor="w")
+        self._search = tk.StringVar()
+        entry = tk.Entry(body, textvariable=self._search, bg=o.FIELD, fg=o.TEXT,
+                         insertbackground=o.GOLD, relief="flat", highlightthickness=1,
+                         highlightbackground=o.BUTTON_BORDER, highlightcolor=o.GOLD,
+                         font=o._font(10), width=34)
+        entry.pack(fill="x", ipady=o._px(3), pady=(o._px(2), o._px(6)))
+        # SPAM and walking stay off while you type here.
+        entry.bind("<FocusIn>", lambda _e: scan_window_open.set())
+        entry.bind("<FocusOut>", lambda _e: scan_window_open.clear())
+        entry.bind("<Return>", lambda _e: self.scan())
+
+        buttons = tk.Frame(body, bg=o.BG)
+        buttons.pack(fill="x")
+        gap = o._px(6)
+        self._scan_button = o._button(buttons, "▶  Scan", self.scan, primary=True)
+        self._scan_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        o._button(buttons, "■  Stop", scan_stop.set).pack(side="left", fill="x", expand=True)
+
+        self._status = tk.Label(body, text="Only Sell shops are opened. It never buys.",
+                                bg=o.BG, fg=o.DIM, font=o._font(8), anchor="w",
+                                justify="left", wraplength=o._px(300))
+        self._status.pack(fill="x", pady=(o._px(6), o._px(4)))
+        self._list = tk.Listbox(body, bg=o.FIELD, fg=o.TEXT, relief="flat",
+                                highlightthickness=1, highlightbackground=o.BUTTON_BORDER,
+                                selectbackground=o.BUTTON_HOVER, font=o._font(9),
+                                width=42, height=10, activestyle="none")
+        self._list.pack(fill="both", expand=True)
+        tk.Label(body, text=f"Saved to {os.path.basename(SCAN_RESULTS_PATH)}  •  "
+                            "move the mouse to stop a scan",
+                 bg=o.BG, fg=o.DIM, font=o._font(8)).pack(anchor="w", pady=(o._px(4), 0))
+
+        # Bottom left, over the chat: store windows open in the middle of the
+        # screen, and the scan must be able to click them.
+        top.update_idletasks()
+        _, screen_h = screen_size()
+        top.geometry(f"+10+{max(0, screen_h - top.winfo_reqheight() - 70)}")
+        top.after(50, lambda: (top.focus_force(), entry.focus_set()))
+        self._poll()
+
+    def scan(self):
+        self.window.focus_set()  # leave the search box so SPAM etc. work again
+        scan_window_open.clear()
+        start_scan(self._search.get().strip())
+
+    def _poll(self):
+        o = self._o
+        running = scan_running.is_set()
+        self._scan_button.configure(text="Scanning…" if running else "▶  Scan",
+                                    fg=o.DIM if running else o.TEXT)
+        status = scan_status.get()
+        if status:
+            self._status.configure(text=status,
+                                   fg=o.GOLD if status.startswith("FOUND") else o.TEXT)
+        results = scan_results()
+        if len(results) != self._shown:
+            self._list.delete(0, "end")
+            for item in results:
+                mark = "✓" if item["verified"] else "~"
+                self._list.insert("end", f"{mark} {item['owner']}: {item['name']} "
+                                         f"×{item['qty']:,}  @ {item['unit']:,}")
+                if item["match"]:
+                    self._list.itemconfigure("end", fg=o.GOLD)
+            self._list.see("end")
+            self._shown = len(results)
+        self._after = self.window.after(300, self._poll)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        scan_stop.set()
+        scan_window_open.clear()
+        self.window.after_cancel(self._after)
+        self.window.destroy()
+        self._on_close()
+
+
+class DWM_THUMBNAIL_PROPERTIES(ctypes.Structure):
+    _fields_ = [("dwFlags", wt.DWORD), ("rcDestination", wt.RECT), ("rcSource", wt.RECT),
+                ("opacity", ctypes.c_ubyte), ("fVisible", wt.BOOL),
+                ("fSourceClientAreaOnly", wt.BOOL)]
+
+
+DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE, DWM_TNP_SOURCECLIENTAREAONLY = 0x1, 0x8, 0x10
+_dwm = ctypes.WinDLL("dwmapi")
+_dwm.DwmRegisterThumbnail.argtypes = [wt.HWND, wt.HWND, ctypes.POINTER(ctypes.c_void_p)]
+_dwm.DwmRegisterThumbnail.restype = ctypes.c_long
+_dwm.DwmUpdateThumbnailProperties.argtypes = [ctypes.c_void_p,
+                                              ctypes.POINTER(DWM_THUMBNAIL_PROPERTIES)]
+_dwm.DwmUpdateThumbnailProperties.restype = ctypes.c_long
+_dwm.DwmUnregisterThumbnail.argtypes = [ctypes.c_void_p]
+_dwm.DwmUnregisterThumbnail.restype = ctypes.c_long
+# Own copies of user32/kernel32, so these declarations don't change the others.
+_u32 = ctypes.WinDLL("user32")
+_k32 = ctypes.WinDLL("kernel32")
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+_u32.EnumWindows.argtypes = [_WNDENUMPROC, wt.LPARAM]
+_u32.IsWindowVisible.argtypes = [wt.HWND]
+_u32.IsIconic.argtypes = [wt.HWND]
+_u32.IsWindow.argtypes = [wt.HWND]
+_u32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+_u32.GetWindow.argtypes = [wt.HWND, ctypes.c_uint]
+_u32.GetWindow.restype = wt.HWND
+_u32.GetWindowTextLengthW.argtypes = [wt.HWND]
+_u32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+_u32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(POINT)]
+_u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+_k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_k32.OpenProcess.restype = wt.HANDLE
+_k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
+                                            ctypes.POINTER(wt.DWORD)]
+_k32.CloseHandle.argtypes = [wt.HANDLE]
+_process_names = {}  # pid -> program file name, lower case
+
+
+def _process_name(pid):
+    if pid not in _process_names:
+        name = ""
+        handle = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            try:
+                buf, size = ctypes.create_unicode_buffer(1024), wt.DWORD(1024)
+                if _k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    name = os.path.basename(buf.value).lower()
+            finally:
+                _k32.CloseHandle(handle)
+        _process_names[pid] = name
+    return _process_names[pid]
+
+
+def game_windows():
+    """The main window of every running game, oldest game first."""
+    found = []
+
+    def check(hwnd, _):
+        if _u32.IsWindowVisible(hwnd) and not _u32.GetWindow(hwnd, 4):  # GW_OWNER
+            pid = wt.DWORD()
+            _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            # Check the program first: asking a window for its title waits on
+            # that window's program, which may be busy.
+            if _process_name(pid.value) in GAME_PROCESS_NAMES and _u32.GetWindowTextLengthW(hwnd):
+                found.append((pid.value, hwnd))
+        return True
+
+    _u32.EnumWindows(_WNDENUMPROC(check), 0)
+    return [hwnd for _, hwnd in sorted(found)]
+
+
+def client_size(hwnd):
+    rect = wt.RECT()
+    _u32.GetClientRect(hwnd, ctypes.byref(rect))
+    return rect.right, rect.bottom
+
+
+def switch_to_game(hwnd):
+    """Bring this game window to the front (restoring it if minimized) and
+    make it the game the overlay buttons work on."""
+    if _u32.IsIconic(hwnd):
+        _u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    game_window.set(hwnd)
+    activate_window(hwnd)
+    print(f"MULTIBAR: switched to game window {hwnd}.")
+
+
+class InstancesSidebar:
+    """MULTIBAR sidebar: a dark, modern column at the right edge of the
+    screen with a live preview of every game window (drawn by Windows itself,
+    like the taskbar previews). Click a preview to switch to that game; the
+    game you're on has a copper frame and dot."""
+
+    # Its own darker, flatter look (not the game-window style of the menu).
+    BG = "#0e0f11"
+    TILE = "#16171a"
+    EDGE = "#24262b"  # tile frame
+    HOVER = "#4a4e57"  # tile frame under the mouse
+    LINE = "#1d1f23"  # under the title
+    ACCENT = "#d08a4e"  # copper, like the logo
+    TEXT = "#e8e8ea"
+    SOFT = "#b4b7bf"  # names of the other games
+    MUTED = "#6f727b"
+    FONT = "Segoe UI"
+
+    def __init__(self, overlay, on_close):
+        o = self._o = overlay
+        self._on_close = on_close
+        self._hwnds = None
+        self._hover = None  # game window whose preview is under the mouse
+        self._tiles = []  # [[hwnd, frame, dot, label, thumbnail handle]]
+
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Multibar")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)  # no -alpha: Windows won't draw previews in it
+        top.configure(bg=self.BG, highlightthickness=1,
+                      highlightbackground=self.EDGE, highlightcolor=self.EDGE)
+
+        header = tk.Frame(top, bg=self.BG, padx=o._px(12), pady=o._px(8))
+        header.pack(fill="x")
+        title = tk.Label(header, text="MULTIBAR", bg=self.BG, fg=self.TEXT,
+                         font=(self.FONT, -o._px(12), "bold"))
+        title.pack(side="left")
+        self._count = tk.Label(header, text="", bg=self.BG, fg=self.MUTED,
+                               font=(self.FONT, -o._px(11)))
+        self._count.pack(side="left", padx=(o._px(8), 0))
+        # Drag the title bar to move it; where you leave it is remembered (its
+        # top right corner, so it keeps its place when it grows or shrinks).
+        o._make_draggable(top, header, title, self._count)
+        for handle in (header, title, self._count):
+            handle.bind("<ButtonRelease-1>", lambda _e: self._save_position(), add="+")
+            handle.configure(cursor="fleur")
+        saved = _layout.get("multibar_position")
+        self._position = tuple(saved) if isinstance(saved, list) and len(saved) == 2 else None
+        close = tk.Label(header, text="✕", bg=self.BG, fg=self.MUTED, cursor="hand2",
+                         font=(self.FONT, -o._px(13)))
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda _e: self.close())
+        close.bind("<Enter>", lambda _e: close.configure(fg=self.TEXT))
+        close.bind("<Leave>", lambda _e: close.configure(fg=self.MUTED))
+        tk.Frame(top, bg=self.LINE, height=1).pack(fill="x")
+
+        self._body = tk.Frame(top, bg=self.BG, padx=o._px(10), pady=o._px(10))
+        self._body.pack(fill="both", expand=True)
+        top.update_idletasks()
+        self._dest = user32.GetParent(top.winfo_id())
+        try:
+            style = user32.GetWindowLongPtrW(self._dest, GWL_EXSTYLE)
+            user32.SetWindowLongPtrW(self._dest, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW)
+        except OSError:
+            pass  # cosmetic only
+        self._discover_after = None
+        self._preview_width = layout_value("multibar", INSTANCE_PREVIEW_WIDTH)
+        grip_theme = ScaledTheme(o, o.scale)
+        grip_theme.BG, grip_theme.DIM = self.BG, self.MUTED
+        self._grip = ResizeGrip(top, grip_theme, lambda: self._preview_width, self._resize,
+                                "multibar", INSTANCE_PREVIEW_WIDTH_RANGE, step=10, corner="sw")
+        self._poll()
+        self._start_discovery()
+    def _resize(self, width):
+        """Resize grip: bigger or smaller previews."""
+        self._preview_width = width
+        self._rebuild(self._hwnds)
+        self._grip.widget.lift()
+
+    # Bring each game whose name isn't known yet to the front, one at a time,
+    # keeping it there until its name has been read (or NAME_DISCOVERY_TIMEOUT
+    # passes), then go back to the game you were on.
+    NAME_DISCOVERY_TIMEOUT = 8.0  # seconds per game
+
+    def _start_discovery(self):
+        self._todo = [h for h in game_windows() if h not in character_names]
+        if not self._todo:
+            return
+        self._return_to = game_hwnd()
+        self._current = None
+        name_discovery.set()
+        print(f"MULTIBAR: reading the names of {len(self._todo)} game(s).")
+        self._discover()
+
+    def _discover(self):
+        now = time.monotonic()
+        current = self._current
+        if current is None or current in character_names or now > self._deadline \
+                or not _u32.IsWindow(current):
+            if current is not None and current not in character_names:
+                print(f"MULTIBAR: couldn't read the name of game window {current}.")
+            if not self._todo:
+                self._end_discovery()
+                return
+            self._current = self._todo.pop(0)
+            self._deadline = now + self.NAME_DISCOVERY_TIMEOUT
+            switch_to_game(self._current)
+        elif user32.GetForegroundWindow() != current:
+            activate_window(current)  # something else came to the front: keep it there
+        self._discover_after = self.window.after(200, self._discover)
+
+    def _end_discovery(self):
+        name_discovery.clear()
+        self._discover_after = None
+        if self._return_to and _u32.IsWindow(self._return_to):
+            switch_to_game(self._return_to)
+
+    def _poll(self):
+        hwnds = game_windows()
+        if hwnds != self._hwnds:
+            self._rebuild(hwnds)
+        self._restyle()
+        # Where each live preview is on screen, so the phone can be sent them.
+        tiles = []
+        for hwnd, canvas in getattr(self, "_canvases", []):
+            if canvas.winfo_exists() and canvas.winfo_ismapped():
+                tiles.append((hwnd, canvas.winfo_rootx(), canvas.winfo_rooty(),
+                              canvas.winfo_width(), canvas.winfo_height()))
+        multibar_tiles.set(tiles)
+        self._after = self.window.after(500, self._poll)
+
+    def _restyle(self):
+        """Copper frame and dot on the game you're on, a lighter frame under
+        the mouse, and each game's character name."""
+        front = game_hwnd()
+        for n, (hwnd, frame, dot, label, _) in enumerate(self._tiles, 1):
+            on = hwnd == front
+            edge = self.ACCENT if on else self.HOVER if hwnd == self._hover else self.EDGE
+            frame.configure(highlightbackground=edge, highlightcolor=edge)
+            dot.configure(fg=self.ACCENT if on else self.MUTED)
+            label.configure(fg=self.TEXT if on else self.SOFT,
+                            text=character_names.get(hwnd) or f"Game {n}")
+        n = len(self._tiles)
+        self._count.configure(text=f"{n} game{'s' if n != 1 else ''}")
+
+    def _save_position(self):
+        top = self.window
+        top.update_idletasks()  # let the last move land first
+        self._position = (top.winfo_rootx() + top.winfo_width(), top.winfo_rooty())
+        save_layout_value("multibar_position", list(self._position))
+
+    def _set_hover(self, hwnd):
+        self._hover = hwnd
+        self._restyle()
+
+    def _unregister(self):
+        for *_, thumb in self._tiles:
+            if thumb:
+                _dwm.DwmUnregisterThumbnail(thumb)
+        self._tiles = []
+
+    def _rebuild(self, hwnds):
+        o, top = self._o, self.window
+        self._hwnds = hwnds
+        self._unregister()
+        for child in self._body.winfo_children():
+            child.destroy()
+        if not hwnds:
+            tk.Label(self._body, text="No Lineage II windows found", bg=self.BG, fg=self.MUTED,
+                     font=(self.FONT, -o._px(12)), padx=o._px(10), pady=o._px(10)).pack()
+
+        _, screen_h = screen_size()
+        sizes = [client_size(h) for h in hwnds]
+        sizes = [(w, h) if w > 0 and h > 0 else (16, 9) for w, h in sizes]
+        # Shrink the previews when they wouldn't all fit on the screen.
+        width = self._preview_width
+        if sizes:
+            room = screen_h - o._px(80) - len(sizes) * o._px(40)
+            width = min(width, int(room / sum(h / w for w, h in sizes)))
+        canvases = []
+        self._canvases = []  # [(game window, its preview canvas)], for the phone
+        for n, (hwnd, (cw, ch)) in enumerate(zip(hwnds, sizes), 1):
+            height = max(1, round(width * ch / cw))
+            frame = tk.Frame(self._body, bg=self.TILE, highlightthickness=1,
+                             highlightbackground=self.EDGE, cursor="hand2")
+            frame.pack(pady=(0 if n == 1 else o._px(8), 0))
+            canvas = tk.Canvas(frame, width=width, height=height, bg=self.TILE,
+                               highlightthickness=0, cursor="hand2")
+            canvas.pack()
+            canvas.create_text(width // 2, height // 2, text="minimized",
+                               fill=self.MUTED, font=(self.FONT, -o._px(12)))
+            caption = tk.Frame(frame, bg=self.TILE, padx=o._px(8), pady=o._px(5),
+                               cursor="hand2")
+            caption.pack(fill="x")
+            dot = tk.Label(caption, text="●", bg=self.TILE, fg=self.MUTED,
+                           font=(self.FONT, -o._px(9)), cursor="hand2")
+            dot.pack(side="left")
+            label = tk.Label(caption, text=f"Game {n}", bg=self.TILE, fg=self.SOFT,
+                             font=(self.FONT, -o._px(12)), cursor="hand2", anchor="w")
+            label.pack(side="left", fill="x", expand=True, padx=(o._px(6), 0))
+            for widget in (frame, canvas, caption, dot, label):
+                widget.bind("<Button-1>", lambda _e, h=hwnd: switch_to_game(h))
+                widget.bind("<Enter>", lambda _e, h=hwnd: self._set_hover(h))
+                widget.bind("<Leave>", lambda _e: self._set_hover(None))
+            canvases.append(canvas)
+            self._canvases.append((hwnd, canvas))
+            self._tiles.append([hwnd, frame, dot, label, None])
+
+        top.update_idletasks()
+        screen_w, _ = screen_size()
+        w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+        if self._position:  # where you dragged it: same top right corner
+            right, y = self._position
+            x = min(max(0, right - w), screen_w - w)
+            y = min(max(0, y), max(0, screen_h - h))
+        else:  # right edge of the screen, in the middle
+            x, y = screen_w - w - 10, max(0, (screen_h - h) // 2)
+        top.geometry(f"+{x}+{y}")
+        top.update_idletasks()
+        # Ask Windows to draw each game into its canvas.
+        for tile, canvas in zip(self._tiles, canvases):
+            thumb = ctypes.c_void_p()
+            if _dwm.DwmRegisterThumbnail(self._dest, tile[0], ctypes.byref(thumb)) != 0:
+                continue
+            x, y = canvas.winfo_rootx() - top.winfo_rootx(), canvas.winfo_rooty() - top.winfo_rooty()
+            props = DWM_THUMBNAIL_PROPERTIES()
+            props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY
+            props.rcDestination = wt.RECT(x, y, x + canvas.winfo_width(), y + canvas.winfo_height())
+            props.fVisible = props.fSourceClientAreaOnly = True
+            _dwm.DwmUpdateThumbnailProperties(thumb, ctypes.byref(props))
+            tile[4] = thumb
+        self._restyle()
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        multibar_tiles.set([])
+        self.window.after_cancel(self._after)
+        if self._discover_after:
+            self.window.after_cancel(self._discover_after)
+            self._end_discovery()
+        self._unregister()
+        self.window.destroy()
+        self._on_close()
+
+
+class GameButton(tk.Canvas):
+    """A button drawn like the game's: two-tone fill (lighter upper half), a
+    light top edge, darker sides and bottom, cream text. Styles: "normal",
+    "ok" (green) and "cancel" (red). configure(text=..., fg=...) works like
+    on a Label, so callers can change its text and text colour."""
+
+    def __init__(self, parent, theme, text, command, style="normal", font=None,
+                 padx=12, pady=5):
+        import tkinter.font as tkfont
+        self._theme, self._style, self._text = theme, style, text
+        self._fg, self._hover, self._command = theme.BUTTON_TEXT, False, command
+        self._font = font
+        metrics = tkfont.Font(font=font)
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, bd=0, cursor="hand2",
+                         width=metrics.measure(text) + 2 * padx + 2,
+                         height=metrics.metrics("linespace") + 2 * pady + 2)
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Enter>", lambda _e: self._set_hover(True))
+        self.bind("<Leave>", lambda _e: self._set_hover(False))
+        self.bind("<Button-1>", lambda _e: self._command())
+
+    def _set_hover(self, hover):
+        self._hover = hover
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 4 or h < 4:
+            return
+        upper, lower, top, side, bottom = self._theme.BUTTON_STYLES[self._style]
+        if self._hover:
+            top = side = self._theme.BUTTON_HOVER_EDGE
+        self.create_rectangle(0, 0, w, h // 2, fill=upper, width=0)
+        self.create_rectangle(0, h // 2, w, h, fill=lower, width=0)
+        self.create_line(0, 0, w, 0, fill=top)
+        self.create_line(0, 0, 0, h, fill=side)
+        self.create_line(w - 1, 0, w - 1, h, fill=side)
+        self.create_line(0, h - 1, w, h - 1, fill=bottom)
+        self.create_text(w // 2, h // 2, text=self._text, fill=self._fg, font=self._font)
+
+    def configure(self, cnf=None, **kw):
+        text, fg = kw.pop("text", None), kw.pop("fg", None)
+        if text is not None:
+            self._text = text
+        if fg is not None:
+            self._fg = fg
+        result = super().configure(cnf, **kw) if (cnf or kw) else None
+        self._draw()
+        return result
+
+    config = configure
+
+
+class NameBanner(tk.Canvas):
+    """The dark name banner from the game's chat window: a horizontal dark
+    gradient with a faint diamond pattern and a gold name in the middle."""
+
+    def __init__(self, parent, theme, height, font):
+        # width=10: just fill whatever width the window has (packed with fill="x").
+        super().__init__(parent, bg=theme.FIELD, height=height, width=10, highlightthickness=1,
+                         highlightbackground=theme.FIELD_BORDER, bd=0)
+        self._theme, self._font = theme, font
+        self._text, self._fg = "", theme.GOLD
+        self.bind("<Configure>", lambda _e: self._draw())
+
+    def set(self, text, fg):
+        if (text, fg) != (self._text, self._fg):
+            self._text, self._fg = text, fg
+            self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 4:
+            return
+        # Dark at the edges, a little lighter in the middle.
+        for x in range(0, w, 4):
+            t = 1 - abs(x / w - 0.5) * 2
+            level = int(12 + 18 * t)
+            self.create_rectangle(x, 0, x + 4, h, width=0,
+                                  fill=f"#{level:02x}{level - 1:02x}{max(0, level - 3):02x}")
+        for x in range(-h, w + h, h):  # faint diamonds
+            self.create_line(x, 0, x + h, h, fill="#2a2621")
+            self.create_line(x + h, 0, x, h, fill="#2a2621")
+        self.create_text(w // 2, h // 2, text=self._text, fill=self._fg, font=self._font)
+
+
+# The L2H logo (top left of the overlay) and the "L2 Helper" title in copper
+# Rockwell Extra Bold, as base64 PNG pictures, one per overlay size.
+HEADER_PICTURES = {  # scale: (logo, title)
+    0.75: (
+        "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"
+        "TweWQFuZSwAAAABJRU5ErkJggg=="
+        ,
+        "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"
+    ),
+    1.0: (
+        "iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAYAAAA7MK6iAAAKwElEQVR42o2Xa3CVx3nHf7v7vucmHR1JR0ICCUkgAZIB"
+        "A8KYi43H4CbBg43t4APxuAnFnQzTOhe3tbHbfHDdzKQ1xG2untBOcJJOJjWywekQOxiMndjINTcjwJIACSGB7pejc7+9"
+        "724/IHt6IZ3ux+fD89/d59l9fn/BH1iRSES9/vprrtYGwF9VUXffsubgpnXLKlaFg7I+ldElQkCxT8ZvTOb7T5wbO3W+"
+        "O/7b6cToO0BGSsHWrUa1teHeKr+4VfDAgYjatq3NBUJrli7ctf3+uTvXtVY1376wEtd1GByYwuOxcF1DoeBSN68caXno"
+        "Gkhx7HdXun95qPeVjqsD+4DYf8n1fwoLY54XQrygK6trtn7j0QXf3fVgTYPOpWg/P27e+iCqx5JSDESNuHIjLUqDiupy"
+        "j5kTEqZpjtd8bm2l3HhXvcioEl7857PXXvrJh0/nybxuzPNSiBcMYG4l/JnogxuX7/n69vpn1i/087NDPc5P3ozKyxMe"
+        "KX1B/umpFt7+BOp9ccqKDFdiAVrr4akf9OLTMW6v0XrXw3P0ju2LrWNno7z4/Y/2Hv+4d/f/FFefiR6ISLHkZf2XT9yz"
+        "/3t/0fJkdmTU+erfn2d/u1+Z8gUiEK7mmw8Uc0/FKFfG8tT4U5TrBMmCYPPccdyyOQy7c4gWguLguyPyw/e79J89vsiN"
+        "bGla39sVq//Snx5848CBiGpr6wRAztRUim1tbuT+FXuee6x2Z/eZvsKX9w5aJ8YbZM38+fgDPsLFggX+FG99MEJpfIB1"
+        "zcUsml+Ef7qfIyfG2DgnRtBjCAaLqG+5jd+P1sqNO96zsulc4eUXN+68d2XTnm3b2twDkYgEEJFIRL32Wpu7qrnxoX98"
+        "tvWNMLHCw89ftcasBlFVVYHrurgG/JYm0jDGmRFFz6TikeYU0wXF0R4PLWGHlnKHfx+sJa8FUhqUUoyNTFJvXTfHfr7B"
+        "6epN2489efjhwdjkr7c+GlHCGCOECAd//Gxr559sKJqz48Wr5mhPWNbOrSTvmJttIAXGgLcQJ6slS+r8WKkRiotthp0w"
+        "V4dz+JQhL4tAgMCgjcG2FP1Xr/PQ7Sn9yx+uFXt/cH5o94/abzPGJKQQwuz4YvOuLz9QV7P/yKh76KJPllTPIupI8sJC"
+        "SHmzCYSh4AlhBSvoHHEo8RhKLMHQlEb4QkzLECktyBhFUiuM8pBxJWU1NfzqtJT7X+1xn9q1qmbL+pZdQggjamtr/fcs"
+        "rbrQ7E3Pv9iXNAMxKf1+LyVei5F4lhuBRgLBCoSATD5PamKIsDNBY7HDxagkV7UElbjOIjuOx7ZwHRe/x8P58RSlXova"
+        "EovpWJqGCqWXNIfF5bi4+vPDw0utdQv8G1Y0+hqPHbxinvxci1y/bj6FfIaTJ/v4zpsDuIEmlBQkkzFqoxd4fJmXBz+/"
+        "jFKvoLN3lB8f7eLQVJbFdWm+GVlFoDTImfZLfP3X49w+2+ZbD64kWFXK2GBc7vnVKXP3l1Y1JuLJDdLJ6807N1bSsKZO"
+        "/+LdSzjS5npUsv/961wILqMsVEHWcSkd7eCVxxrYsWUlZ86N8l77II3zavmHh2q4b66fN0aCXLx4A1FUynuXJsjOvYOu"
+        "fCk3oi6ecDVvfdjL8o3zdeSuUlBqs1xe470zVRCc7EH4bJuu3kkELmUBDyWhcrSrsZRiXBRx+PQoBw9387V/62bv4Usc"
+        "P3KOqvmzWb+oBNsIAl7FxPAobiZDVvrJGg86mySfTVPms/h9x4hIOYaWMnOnBU6dazTRjBHlAYvG2lLSySRCKbQQIAxS"
+        "O/hql/C9jlMsVwOY5k1cH/mEutogE+N5EukCri5gpKCqNsy61nmUTI4gUi6+kgBOKsnsygBjl8eFEBK3UKizMnld4gjw"
+        "Z0bFmtYa0skk8ZSL4xpQM/+bMRR7faRqF/POcD8VU4N8q9WmoqKc9uPnOX5ZUlwaIp8rMD4UpWVJPWttQybvEMsU6L88"
+        "REN9mLVjaZEvOOS0KLGMEShtyHmKOXp2lLJgkCKPRM68R0spsq5mvK+DcF0LNeVV7G4cYPOqJt76XQ+vdsboDrcSmrqC"
+        "dH3kYynePNbNeNYBR7O8eRYrbpvFRyev0zEQw7YtXK2xPJaMK6l82gqadDIuErEc0xgsDBlj4yRzVExf4JHSKG/0K/au"
+        "dlje2MDf/msHh4YE+YY1hDM3qExdp29qAcEqTTSV4uXRcubmp1jdVGB42iGRzDKVzBohpPBZIi47B3MDTq7A8nnSOE6B"
+        "8iIPxUEP9SHFMt1LS+pjvr0hRHFREXd7r7GiqYqOnigL6otZ2VTOGtXHT7/gY1V1EdOxFNLJgTHMql9ISUUlsXiO4ck8"
+        "YwmXe1vnGHIZrkX1gHWhP3kyncrdsWCOMuOXbfxeQdJRrL6zhbVODo+3kmwszdnLwzy1eSmjUZfZ1SHmeiq4S+VRUtDV"
+        "E+X9gSQvfbEBx9UEfRYY0ChCXqip8mHFg4xU+0winqG7P3HSGorxm/au5J/3XZiSq2eXMzmVZGgqh9YaIcDv82DyLsuD"
+        "kumhGO+MjhBL57C1ZlVTJR7Lxy/+4xKVpX5iKYcbgxPUBL24F0/j84PfKqbjk0GsvOZc+7DE8tAz6f5GAP5H7m6+0Fym"
+        "51/uT5uz/Vr6vBLHcZFKId0886wCN7RNwrGI+8qQwXI8yUmK4wPM8iouixBBJXALBTxKopRitFAgIBVlHotoOsvqeVLf"
+        "sbBMfDToXD30QfdSC8i0X83ue/yPZ+154L46N/L9MZnwzqYo6MfVBu04nEzH8fiLsTx+wraNEAJdUUMsXsNUIUdJ2Szy"
+        "roMxhgIgtKHUspAei6GpBKHQKE9/tUx3d09bZ06k9wEZZUA8k1h4YTwx8ZWNjTLUUGmbE1dcESgK4rdtbGXjD5TgsT3Y"
+        "UoIxoDUCjd9XRCAQRBiDrSSWVNhSYSuBJQWFnEM2NspzX0CXu1n5dwfHhi71Vz1hGMyrF0AJBrPjpro3E088tuveUicU"
+        "suW7FxIC6cXjsTFGY8ynuCRACEDMxD9Ft5szWxiDUpJUOk82PsHfbPGae6u1+8MjU6ojXvaV9PSZ85+AUoCJgDqXmuhK"
+        "WlVF2WRm/ZYl0pkVttSpK9Mksga/34dSamYu3wpSb27KkhIDTE7FsAoTPLPJ5o/m5Jz978XtowNq79C1iz8CVCe4CqBz"
+        "BuBPtJ94+0ahqj4+nV55fxPOxhVBxmJ50TOUIJ1xkVIBAttWSAlSCKQQFAoOjuMQiyXJpqdYNy/Pd7YW6yqdcH/2ftw+"
+        "ct37yrW+7q9FHn1UdXZ26v+Ft8+D+LZSun7RnXua/NFnti/V3LF4lnNu3Javns7InglDPq+IZm1AzxxWUBbIY0mHRdWK"
+        "7au8ellY64vd09ZPT+fpinv2jg907XZdV352NbcCerjZtI1L128tkcnvLg4mGzY22cyrLzOeEr9OC784fTUpMFpgJNJS"
+        "prXBY2wnYwqJnOwbiIsTfQ4XpnzXsoHw010nj7+ujflvon/Qwszwtht5dl/o47df3WWnx3c2BAvNi8LQUGERChjcGRAU"
+        "QjCdNQxMGi5NGK4lRbcTmPXKis9v2tf24nOxT3P9v7zTjGtTtN30PC+1D/j/ZfeT9zmp+CaTmFwlTaFeSlWCAa2duLB9"
+        "/aqk8pT0Bn77xDf++p2/2rYu86nxa2tru6Vp+0+KOhw6uIrmCgAAAABJRU5ErkJggg=="
+        ,
+        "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"
+    ),
+    1.25: (
+        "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"
+        ,
+        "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"
+    ),
+    1.5: (
+        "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"
+        ,
+        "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"
+    ),
+    1.75: (
+        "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"
+        "reIP8crrr/8HOQZETeK8OYQAAAAASUVORK5CYII="
+        ,
+        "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"
+        "kCBBwsWL/wdpNon1OV18ywAAAABJRU5ErkJggg=="
+    ),
+    2.0: (
+        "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"
+        "5/9nP/8XE4zD/wTzjqMAAAAASUVORK5CYII="
+        ,
+        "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"
+    ),
+}
+
+
+def _load_layout():
+    try:
+        with open(LAYOUT_PATH, encoding="utf-8") as f:
+            layout = json.load(f)
+        return layout if isinstance(layout, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f"Overlay sizes: could not read {LAYOUT_PATH} ({e}) - using the defaults.")
+        return {}
+
+
+_layout = _load_layout()
+
+
+def layout_value(key, default):
+    """The saved size of overlay window `key`, or default."""
+    value = _layout.get(key, default)
+    return value if isinstance(value, (int, float)) else default
+
+
+def save_layout_value(key, value):
+    _layout[key] = value
+    try:
+        temp_path = LAYOUT_PATH + ".tmp"
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(_layout, f, indent=1)
+        os.replace(temp_path, LAYOUT_PATH)
+    except OSError as e:
+        print(f"Overlay sizes: could not save ({e}).")
+
+
+class ScaledTheme:
+    """The overlay's look (colours, fonts, buttons, title bar) at another
+    size, so each overlay window can have its own: the Overlay methods run
+    with this object as `self`, so they use its `scale`."""
+
+    def __init__(self, overlay, scale):
+        self._overlay = overlay
+        self.scale = scale
+
+    def __getattr__(self, name):
+        attr = getattr(type(self._overlay), name, None)
+        if callable(attr) and not isinstance(attr, type):
+            return attr.__get__(self)
+        return getattr(self._overlay, name)
+
+
+class ResizeGrip:
+    """A small ◢ in a bottom corner of an overlay window: drag it to make
+    the window bigger or smaller. get() returns the current size value,
+    apply(value) rebuilds the window at a new one; the final value is saved
+    under `key`. proportional=True: the value is a scale, changed in step
+    with the window's width; otherwise it changes 1 per pixel dragged."""
+
+    def __init__(self, window, theme, get, apply, key, value_range, step,
+                 proportional=False, corner="se"):
+        self._window, self._get, self._apply, self._key = window, get, apply, key
+        self._range, self._step, self._proportional = value_range, step, proportional
+        self._corner = corner
+        self.widget = tk.Label(window, text="◢" if corner == "se" else "◣",
+                               cursor="size_nw_se" if corner == "se" else "size_ne_sw",
+                               padx=0, pady=0, bd=0)
+        self.widget.bind("<ButtonPress-1>", self._press)
+        self.widget.bind("<B1-Motion>", self._drag)
+        self.widget.bind("<ButtonRelease-1>", self._release)
+        self.restyle(theme)
+
+    def restyle(self, theme):
+        """Match the window's size and put the grip back on top of it."""
+        self.widget.configure(bg=theme.BG, fg=theme.DIM, font=theme._font(8))
+        self.widget.place(relx=1 if self._corner == "se" else 0, rely=1, anchor=self._corner,
+                          x=-1 if self._corner == "se" else 1, y=-1)
+        self.widget.lift()
+
+    def _press(self, event):
+        self._start_x, self._start_value = event.x_root, self._get()
+        self._start_width = max(1, self._window.winfo_width())
+        self._last_apply = 0.0
+
+    def _value(self, event):
+        dx = event.x_root - self._start_x
+        if self._corner == "sw":
+            dx = -dx  # dragging left makes it bigger
+        if self._proportional:
+            value = self._start_value * (self._start_width + dx) / self._start_width
+        else:
+            value = self._start_value + dx
+        value = round(value / self._step) * self._step
+        lo, hi = self._range
+        return round(min(hi, max(lo, value)), 3)
+
+    def _drag(self, event):
+        value = self._value(event)
+        now = time.monotonic()
+        if value != self._get() and now - self._last_apply >= 0.08:
+            self._last_apply = now
+            self._apply(value)
+
+    def _release(self, event):
+        value = self._value(event)
+        if value != self._get():
+            self._apply(value)
+        save_layout_value(self._key, self._get())
+
+
+class Overlay:
+    """Always-on-top menu panel showing the script's state, with
+    Start/Pause and Quit buttons. Runs on the main thread."""
+
+    # Lineage 2 window style, inspired by the game's "Select Character" and
+    # "Chat with Friends" windows (colours measured from screenshots).
+    BG = "#191a18"  # window background
+    HEADER = BG  # title area
+    TITLE_LINE = "#2c2a26"  # faint line under the title
+    BORDER = "#3d3a34"  # 1 px window frame
+    FIELD = "#171717"  # panels, text fields, lists
+    FIELD_BORDER = "#343535"  # panel frame
+    LABEL = "#b4b4b4"  # panel labels ("EXP Acquired")
+    TEXT = "#dbdbd1"  # titles, normal text
+    BUTTON_TEXT = "#e5dbbd"
+    DIM = "#8a877f"
+    GOLD = "#a89775"  # values and names ("32,172,272,557 Exp", "IKAKZ")
+    GREEN = "#9cc46e"
+    RED = "#d9695a"
+    CLOSE = "#a29272"
+    # Two-tone game buttons: (upper fill, lower fill, top edge, side edges, bottom edge)
+    BUTTON_STYLES = {
+        "normal": ("#362f25", "#221d15", "#927e70", "#534f45", "#47443a"),
+        "ok": ("#34432c", "#243020", "#86a06a", "#4f6142", "#3c4a35"),
+        "cancel": ("#4e2c2a", "#361d1b", "#a07062", "#6a4540", "#4d3633"),
+    }
+    BUTTON_HOVER_EDGE = "#d2c4a6"
+    # Kept for windows that use plain Tk widgets
+    BUTTON = "#2e2820"
+    BUTTON_HOVER = "#3a3229"
+    BUTTON_BORDER = "#6e6352"
+    BUTTON_BORDER_HOVER = "#b8ae95"
+    FONT = "Tahoma"
+    TITLE_FONT = "Tahoma"
+
+    def __init__(self, on_quit):
+        self._on_quit = on_quit
+        self._admin = is_admin()
+        self._names_editor = None
+        self._scan_window = None
+        self._instances = None
+        self._spam_editor = None
+        self._phone_window = None
+        self._hover_focus = False  # True while the overlay took focus for a hover
+
+        root = self.root = tk.Tk()
+        root.title("L2 Helper")
+        root.overrideredirect(True)  # no Windows title bar; we draw our own
+        root.attributes("-topmost", True)
+        root.attributes("-alpha", OVERLAY_ALPHA)
+        root.configure(bg=self.BG, highlightthickness=1,
+                       highlightbackground=self.BORDER, highlightcolor=self.BORDER)
+        root.geometry(f"+{OVERLAY_POSITION[0]}+{OVERLAY_POSITION[1]}")
+        root.report_callback_exception = self._callback_error
+        # The game draws its UI at fixed pixel sizes whatever the Windows
+        # display scaling, so do the same: 1 pt = 4/3 px (96 DPI), giving the
+        # game's 12 px text for 9 pt and its 16 px titles for 12 pt.
+        self._pixels_per_point = 4 / 3
+        self.scale = layout_value("main", OVERLAY_SCALE)
+        self._minimized = False
+
+        self._build_header()
+        self._build_rows()
+        self._build_buttons()
+        self._grip = ResizeGrip(self.root, self, lambda: self.scale, self._rescale,
+                                "main", OVERLAY_SCALE_RANGE, step=0.05, proportional=True)
+
+        root.update_idletasks()
+        self._make_tool_window()
+        # Removing the title bar lets Windows move the window when it first
+        # appears, so place it again once it's on screen.
+        self._place()
+        root.after(100, self._place)
+        self._refresh()
+        self._watch_focus()
+
+    # --- layout ---
+
+    def _font(self, points, bold=False):
+        """Font scaled by this window's size (negative size = pixels in Tk)."""
+        pixels = max(1, round(points * self._pixels_per_point * self.scale))
+        return (self.FONT, -pixels, "bold") if bold else (self.FONT, -pixels)
+
+    def _px(self, pixels):
+        """Spacing scaled by this window's size."""
+        return round(pixels * self.scale)
+
+    def _build_header(self):
+        size = min(HEADER_PICTURES, key=lambda s: abs(s - self.scale))
+        logo, title = HEADER_PICTURES[size]
+        self._logo_image = tk.PhotoImage(master=self.root, data=logo)
+        self._title_image = tk.PhotoImage(master=self.root, data=title)
+        self._header(self.root, "L2 Helper", self.quit, logo=True)
+
+    def _rescale(self, scale):
+        """Resize grip: rebuild the main window's contents at a new size."""
+        self.scale = scale
+        for child in self.root.winfo_children():
+            if child is not self._grip.widget and not isinstance(child, tk.Toplevel):
+                child.destroy()
+        self._build_header()
+        self._build_rows()
+        self._build_buttons()
+        self._grip.restyle(self)
+        if self._minimized:
+            self._minimized = False
+            self.root.update_idletasks()  # lay it out at the new size, then fold again
+            self.toggle_minimized()
+
+    def toggle_minimized(self):
+        """Minimize button: show only the title bar, or everything again.
+        (The overlay has no taskbar button, so it folds up instead.)"""
+        own = [c for c in self.root.winfo_children()
+               if c is not self._grip.widget and not isinstance(c, tk.Toplevel)]
+        header, body = own[0], own[2:]  # the title bar; everything under it and its line
+        if not self._minimized:
+            # The title bar gets its width from what's under it: keep that width.
+            header.configure(width=header.winfo_width())
+            self._folded = [(widget, widget.pack_info()) for widget in body
+                            if widget.winfo_manager() == "pack"]
+            for widget, _ in self._folded:
+                widget.pack_forget()
+            self._grip.widget.place_forget()
+            self._minimized = True
+        else:
+            for widget, info in self._folded:
+                info.pop("in", None)
+                widget.pack(**info)
+            header.configure(width=1)  # fit what's under it again
+            self._grip.restyle(self)
+            self._minimized = False
+        self._minimize_label.configure(text="□" if self._minimized else "—")
+
+    def _header(self, window, text, on_close, logo=False):
+        """Title bar like the game's windows: title centred in a slightly
+        lighter bar, thin close X on the right, a brown line underneath.
+        logo=True: the L2H logo on the left and the copper title picture.
+        Dragging the title bar moves the window."""
+        header = tk.Frame(window, bg=self.HEADER)
+        header.pack(fill="x")
+        close = self._close_label(header, on_close)
+        close.pack(side="right")
+        if logo:
+            # Minimize: fold the window down to its title bar (and back).
+            minimize = self._close_label(header, self.toggle_minimized)
+            minimize.configure(text="□" if self._minimized else "—", padx=self._px(4))
+            minimize.pack(side="right")
+            self._minimize_label = minimize
+            # Title centred in the bar; the logo centred in the space left of it.
+            header.configure(height=max(self._logo_image.height(),
+                                        self._title_image.height()) + 2 * self._px(4))
+            header.pack_propagate(False)
+            spacer = tk.Label(header, image=self._logo_image, bg=self.HEADER, bd=0)
+            title = tk.Label(header, image=self._title_image, bg=self.HEADER, bd=0)
+            title.place(relx=0.5, rely=0.5, anchor="center")
+
+            def place_logo(_event=None):
+                left_space = (header.winfo_width() - self._title_image.width()) / 2
+                spacer.place(x=round(left_space / 2), rely=0.5, anchor="center")
+
+            header.bind("<Configure>", place_logo, add="+")
+            place_logo()
+            self._make_draggable(window, header, title, spacer)
+            tk.Frame(window, bg=self.TITLE_LINE, height=1).pack(fill="x")
+            return header
+        # An equal-width spacer on the left keeps the title exactly centred.
+        spacer = tk.Label(header, text="✕", bg=self.HEADER, fg=self.HEADER,
+                          font=self._font(11), padx=self._px(10))
+        spacer.pack(side="left")
+        title = tk.Label(header, text=text, bg=self.HEADER, fg=self.TEXT,
+                         font=(self.TITLE_FONT, self._font(12)[1]), pady=self._px(8))
+        title.pack(side="left", fill="x", expand=True)
+        self._make_draggable(window, header, title, spacer)
+        tk.Frame(window, bg=self.TITLE_LINE, height=1).pack(fill="x")
+        return header
+
+    def _close_label(self, parent, command):
+        close = tk.Label(parent, text="✕", bg=self.HEADER, fg=self.CLOSE,
+                         font=self._font(11), padx=self._px(10), cursor="hand2")
+        close.bind("<Button-1>", lambda _e: command())
+        close.bind("<Enter>", lambda _e: close.configure(fg=self.TEXT))
+        close.bind("<Leave>", lambda _e: close.configure(fg=self.CLOSE))
+        return close
+
+    def _make_draggable(self, window, *handles):
+        """Dragging any of `handles` moves `window`."""
+        offset = [0, 0]
+
+        def start(event):
+            offset[:] = [event.x_root - window.winfo_x(), event.y_root - window.winfo_y()]
+
+        def move(event):
+            window.geometry(f"+{event.x_root - offset[0]}+{event.y_root - offset[1]}")
+
+        for handle in handles:
+            handle.bind("<ButtonPress-1>", start)
+            handle.bind("<B1-Motion>", move)
+
+    def _build_rows(self):
+        outer = tk.Frame(self.root, bg=self.BG, padx=self._px(8), pady=self._px(6))
+        outer.pack(fill="x")
+        # The current target, in a name banner like the game's chat window.
+        # Lined up with the labels in the panel below (its 1 px frame + padding).
+        tk.Label(outer, text="Target", bg=self.BG, fg=self.LABEL, font=self._font(9),
+                 anchor="w").pack(fill="x", padx=(self._px(12) + 1, 0),
+                                          pady=(0, self._px(2)))
+        self._banner = NameBanner(outer, self, self._px(26), self._font(10))
+        self._banner.pack(fill="x", pady=(0, self._px(6)))
+        # Status rows in a dark panel, like "Play Report".
+        body = tk.Frame(outer, bg=self.FIELD, padx=self._px(12), pady=self._px(8),
+                        highlightthickness=1, highlightbackground=self.FIELD_BORDER)
+        body.pack(fill="x")
+        body.columnconfigure(1, weight=1)
+        self._values = {}
+        rows = ("Clicker", "Clicks", "Screenshot", "Admin", "License")
+        if not SHOW_START:  # the clicker can't be started, so its rows are hidden too
+            rows = rows[2:]
+        for row, name in enumerate(rows):
+            tk.Label(body, text=name, bg=self.FIELD, fg=self.LABEL, font=self._font(9)).grid(
+                row=row, column=0, sticky="w", pady=self._px(1))
+            value = tk.Label(body, text="—", bg=self.FIELD, fg=self.GOLD, width=18,
+                             anchor="e", font=self._font(9))
+            value.grid(row=row, column=1, sticky="e", pady=self._px(1))
+            self._values[name] = value
+
+    def _build_buttons(self):
+        gap = self._px(4)
+        row = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
+        row.pack(fill="x", pady=(0, gap))
+        self._toggle_button = self._button(row, "", clicker_state.toggle, primary=True)
+        if SHOW_START:
+            self._toggle_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        # Spam sits where Start was, green like it.
+        self._spam_button = self._button(row, "Spam", spam, primary=True)
+        self._spam_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._button(row, "Quit", self.quit, dim=True).pack(side="left")
+
+        invites = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
+        invites.pack(fill="x", pady=(0, gap))
+        self._button(invites, "Invite CP", invite_cp).pack(
+            side="left", fill="x", expand=True, padx=(0, gap))
+        self._button(invites, "Edit CP", self.open_cp_editor).pack(
+            side="left", fill="x", expand=True)
+
+        extras = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
+        extras.pack(fill="x", pady=(0, self._px(6)))
+        self._button(extras, "SpamEdit", self.open_spam_editor).pack(
+            side="left", fill="x", expand=True, padx=(0, gap))
+        self._walk_button = self._button(extras, "2 spots", autowalk)
+        if SHOW_TWO_SPOTS:
+            self._walk_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._instances_button = self._button(extras, "Multibar", self.toggle_instances)
+        self._instances_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._phone_button = self._button(extras, "Phone", self.open_phone_window)
+        self._phone_button.pack(side="left", fill="x", expand=True)
+
+        fight = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
+        fight.pack(fill="x", pady=(0, self._px(8)))
+        extras.pack_configure(pady=(0, gap))
+        self._retaliate_button = self._button(fight, "Retaliate", retaliate)
+        self._retaliate_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._ress_button = self._button(fight, "A. Ress", auto_ress)
+        self._ress_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._party_button = self._button(fight, "A. Party", auto_party)
+        self._party_button.pack(side="left", fill="x", expand=True)
+        self._roam_button = self._button(extras, "Auto-roam", auto_roam)
+        if SHOW_AUTO_ROAM:
+            self._roam_button.pack(side="left", fill="x", expand=True, padx=(gap, 0))
+        if SHOW_SCAN_SHOPS:
+            self._button(extras, "Scan shops", self.open_scan_window).pack(
+                side="left", fill="x", expand=True, padx=(gap, 0))
+
+    def _button(self, parent, text, command, primary=False, dim=False):
+        """A two-tone game button (see GameButton). primary = green like the
+        game's confirm buttons; dim = red like its Cancel."""
+        style = "ok" if primary else "cancel" if dim else "normal"
+        return GameButton(parent, self, text, command, style=style, font=self._font(9),
+                          padx=self._px(10), pady=self._px(3))
+
+    def _make_tool_window(self):
+        """Hide the overlay from the taskbar."""
+        try:
+            hwnd = self._hwnd = user32.GetParent(self.root.winfo_id())
+            style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW)
+        except OSError:
+            pass  # cosmetic only
+
+    # --- behaviour ---
+
+    def _watch_focus(self):
+        """Keep clicks on the overlay out of the game: while the pointer is
+        over an overlay window, make the overlay the window in front (so the
+        game doesn't see the click); when it leaves, put the game back in
+        front. Also remembers which window is the game."""
+        front = user32.GetForegroundWindow()
+        if front and not is_own_window(front):
+            game_window.set(front)
+        if name_discovery.is_set():  # MULTIBAR is putting games in front; don't take it
+            self._hover_focus = False
+            self.root.after(40, self._watch_focus)
+            return
+        x, y = cursor_pos()
+        over = any(ox <= x < ox + ow and oy <= y < oy + oh
+                   for ox, oy, ow, oh in overlay_rects.get() or [])
+        if over and not is_own_window(front):
+            activate_window(getattr(self, "_hwnd", None))
+            self._hover_focus = True
+        elif not over and self._hover_focus:
+            self._hover_focus = False
+            # Leave the focus with an editor window you may be typing in.
+            if not (self._names_editor or self._scan_window or self._spam_editor) \
+                    and is_own_window(front):
+                activate_window(game_window.get())
+        self.root.after(40, self._watch_focus)
+
+    def _place(self):
+        self.root.geometry(f"+{OVERLAY_POSITION[0]}+{OVERLAY_POSITION[1]}")
+
+    def open_cp_editor(self):
+        """EDIT CP button: open the names editor, or bring it to the front."""
+        if self._names_editor:
+            self._names_editor.lift()
+        else:
+            self._names_editor = NamesEditor(self, on_close=self._cp_editor_closed)
+
+    def _cp_editor_closed(self):
+        self._names_editor = None
+
+    def open_scan_window(self):
+        """SCAN SHOPS button: open the scan window, or bring it to the front."""
+        if self._scan_window:
+            self._scan_window.lift()
+        else:
+            self._scan_window = ScanWindow(self, on_close=self._scan_window_closed)
+
+    def _scan_window_closed(self):
+        self._scan_window = None
+
+    def open_phone_window(self):
+        """PHONE button: open the phone connection window, or bring it to the front."""
+        if self._phone_window:
+            self._phone_window.lift()
+        else:
+            self._phone_window = PhoneWindow(self, on_close=self._phone_window_closed)
+
+    def _phone_window_closed(self):
+        self._phone_window = None
+
+    def open_spam_editor(self):
+        """SPAMEDIT button: open the spam keys/speed editor, or bring it to the front."""
+        if self._spam_editor:
+            self._spam_editor.lift()
+        else:
+            self._spam_editor = SpamEditor(self, on_close=self._spam_editor_closed)
+
+    def _spam_editor_closed(self):
+        self._spam_editor = None
+
+    def toggle_instances(self):
+        """MULTIBAR button: open or close the game previews sidebar."""
+        if self._instances:
+            self._instances.close()
+        else:
+            self._instances = InstancesSidebar(self, on_close=self._instances_closed)
+
+    def _instances_closed(self):
+        self._instances = None
+
+    def _refresh(self):
+        while ui_requests:  # asked for by the phone (Tk may only be used from here)
+            request = ui_requests.pop(0)
+            if request == "open multibar" and not self._instances:
+                self.toggle_instances()
+        active, clicks = clicker_state.snapshot()
+        self._set("Clicker", "◆  running" if active else "◆  paused",
+                  self.GREEN if active else self.RED)
+        self._set("Clicks", str(clicks))
+
+        status = ocr_status.get()
+        if status is None:
+            self._set("Target", "starting…", self.DIM)
+        elif status != "on":
+            self._set("Target", f"OCR {status}", self.RED)
+        else:
+            target = current_target.get()
+            self._set("Target", target or "none", self.GOLD if target else self.DIM)
+
+        shot = last_screenshot_time.get()
+        if shot is None:
+            self._set("Screenshot", "waiting…", self.DIM)
+        else:
+            age = time.monotonic() - shot
+            self._set("Screenshot", f"{age:.1f}s ago",
+                      self.TEXT if age < 3 * SCREENSHOT_INTERVAL_SECONDS else self.RED)
+
+        self._set("Admin", "yes" if self._admin else "no",
+                  self.GREEN if self._admin else self.RED)
+        expiry = license_expiry.get()
+        if expiry:
+            days_left = (expiry - datetime.date.today()).days
+            if days_left < 0:
+                print(f"LICENSE: expired on {expiry:%d %b %Y} - closing. "
+                      "Start the program again to enter a new key.")
+                self.quit()
+                return
+            self._set("License", "last day" if days_left == 0 else
+                      f"{days_left} day{'s' if days_left != 1 else ''} left",
+                      self.RED if days_left <= 3 else self.TEXT)
+        for button, on, label in ((self._party_button, party_on, "A. Party"),
+                                  (self._ress_button, ress_on, "A. Ress"),
+                                  (self._retaliate_button, retaliate_on, "Retaliate"),
+                                  (self._walk_button, autowalk_on, "2 spots"),
+                                  (self._roam_button, roam_on, "Auto-roam"),
+                                  (self._spam_button, spam_on, "Spam")):
+            if on.is_set():
+                button.configure(text=f"■  Stop {label.lower()}", fg=self.RED)
+            else:
+                button.configure(text=label, fg=self.TEXT)
+        self._instances_button.configure(fg=self.GOLD if self._instances else self.TEXT)
+        self._toggle_button.configure(
+            text="❚❚  Pause" if active else "▶  Start")
+
+        root = self.root
+        rects = [(root.winfo_rootx(), root.winfo_rooty(),
+                  root.winfo_width(), root.winfo_height())]
+        for window in (self._names_editor, self._scan_window, self._instances,
+                       self._spam_editor, self._phone_window):
+            if window:
+                rects.append(window.rect())
+        overlay_rects.set(rects)
+        root.after(OVERLAY_REFRESH_MS, self._refresh)
+
+    def _set(self, name, text, color=None):
+        if name == "Target":  # shown in the name banner
+            self._banner.set(text if text != "none" else "No target", color or self.GOLD)
+            return
+        if name in self._values:  # hidden rows aren't there
+            self._values[name].configure(text=text, fg=color or self.GOLD)
+
+    def _callback_error(self, exc_type, exc, tb):
+        # Ctrl+C in the terminal arrives inside a Tk callback; treat it as Quit.
+        if issubclass(exc_type, KeyboardInterrupt):
+            print("\nQuit by Ctrl+C.")
+            self.quit()
+        else:
+            traceback.print_exception(exc_type, exc, tb)
+
+    def quit(self):
+        self._on_quit()
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+class LicenseWindow:
+    """Asks for a license key before the program starts (Royal gold style).
+    Shows this PC's Machine ID to send to the seller. run() returns True once
+    a valid key has been entered, False if the window was closed."""
+
+    def __init__(self, message):
+        o = Overlay  # colours and fonts
+        self.ok = False
+        root = self.root = tk.Tk()
+        root.title("L2 Helper - License")
+        root.configure(bg=o.BG)
+        root.resizable(False, False)
+        root.attributes("-topmost", True)
+        ppp = root.winfo_fpixels("1p")
+
+        def font(points, family=o.FONT):
+            return (family, -round(points * ppp))
+
+        tk.Label(root, text="L2 Helper", bg=o.BG, fg=o.GOLD, font=font(16, o.TITLE_FONT),
+                 padx=20, pady=12).pack(anchor="w")
+        tk.Frame(root, bg=o.BORDER, height=1).pack(fill="x")
+        body = tk.Frame(root, bg=o.BG, padx=20, pady=14)
+        body.pack(fill="both")
+
+        tk.Label(body, text="Your Machine ID - send it to get your key:", bg=o.BG,
+                 fg=o.DIM, font=font(9)).pack(anchor="w")
+        row = tk.Frame(body, bg=o.BG)
+        row.pack(fill="x", pady=(4, 12))
+        mid = machine_id()
+        mid_field = tk.Entry(row, bg=o.FIELD, fg=o.GOLD, relief="flat", font=font(12, "Consolas"),
+                             readonlybackground=o.FIELD, highlightthickness=1,
+                             highlightbackground=o.BUTTON_BORDER, width=16, justify="center")
+        mid_field.insert(0, mid)
+        mid_field.configure(state="readonly")
+        mid_field.pack(side="left", ipady=4)
+        self._copy_button = self._button(row, "Copy", lambda: self._copy(mid))
+        self._copy_button.pack(side="left", padx=(8, 0))
+
+        tk.Label(body, text="License key:", bg=o.BG, fg=o.DIM, font=font(9)).pack(anchor="w")
+        self._key = tk.StringVar()
+        entry = tk.Entry(body, textvariable=self._key, bg=o.FIELD, fg=o.TEXT,
+                         insertbackground=o.GOLD, relief="flat", highlightthickness=1,
+                         highlightbackground=o.BUTTON_BORDER, highlightcolor=o.GOLD,
+                         font=font(11, "Consolas"), width=30)
+        entry.pack(fill="x", ipady=4, pady=(4, 8))
+        entry.bind("<Return>", lambda _e: self._activate())
+        self._status = tk.Label(body, text=message, bg=o.BG, fg=o.DIM, font=font(9),
+                                wraplength=360, justify="left", anchor="w")
+        self._status.pack(fill="x", pady=(0, 10))
+        buttons = tk.Frame(body, bg=o.BG)
+        buttons.pack(fill="x")
+        self._button(buttons, "Activate", self._activate, primary=True).pack(
+            side="left", fill="x", expand=True, padx=(0, 6))
+        self._button(buttons, "Quit", root.destroy).pack(side="left")
+
+        root.update_idletasks()
+        w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+        sw, sh = screen_size()
+        root.geometry(f"+{(sw - w) // 2}+{(sh - h) // 3}")
+        root.after(100, lambda: (root.focus_force(), entry.focus_set()))
+
+    def _button(self, parent, text, command, primary=False):
+        o = Overlay
+        border = o.GOLD if primary else o.BUTTON_BORDER
+        button = tk.Label(parent, text=text, bg=o.BG, fg=o.GOLD if primary else o.TEXT,
+                          font=(o.FONT, -14), padx=14, pady=6, cursor="hand2",
+                          highlightthickness=1, highlightbackground=border)
+        button.bind("<Button-1>", lambda _e: command())
+        button.bind("<Enter>", lambda _e: button.configure(highlightbackground=o.GOLD))
+        button.bind("<Leave>", lambda _e: button.configure(highlightbackground=border))
+        return button
+
+    def _copy(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self._copy_button.configure(text="Copied")
+
+    def _activate(self):
+        expiry, message = check_license(self._key.get().strip())
+        if expiry:
+            self.ok = True
+            print(f"LICENSE: activated - {message}")
+            self.root.destroy()
+        else:
+            self._status.configure(text=message, fg=Overlay.RED)
+
+    def run(self):
+        self.root.mainloop()
+        return self.ok
+
+
+def ensure_license():
+    """True if a valid license is saved, or the user enters one now."""
+    expiry, message = check_license()
+    if expiry:
+        print(f"LICENSE: {message}")
+        return True
+    print(f"LICENSE: {message}")
+    return LicenseWindow(message).run()
+
+
+class Tee:
+    """Write printed text to the console and a log file, with timestamps
+    in the file."""
+
+    def __init__(self, console, path):
+        self._console = console
+        self._file = open(path, "a", encoding="utf-8", buffering=1)
+        self._lock = threading.Lock()
+        self._at_line_start = True
+
+    def write(self, text):
+        with self._lock:
+            if self._console:
+                self._console.write(text)
+            for part in text.splitlines(keepends=True):
+                if self._at_line_start:
+                    self._file.write(time.strftime("%H:%M:%S "))
+                self._file.write(part)
+                self._at_line_start = part.endswith("\n")
+        return len(text)
+
+    def flush(self):
+        with self._lock:
+            if self._console:
+                self._console.flush()
+            self._file.flush()
+
+
+def minimize_console():
+    """Minimize the cmd window the script runs in (it keeps running in the
+    taskbar). With Windows Terminal, the console handle is a stand-in owned
+    by the real terminal window, so minimize that one too."""
+    hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+    if not hwnd:
+        return
+    SW_MINIMIZE, GW_OWNER = 6, 4
+    user32.ShowWindow(hwnd, SW_MINIMIZE)
+    owner = user32.GetWindow(hwnd, GW_OWNER)
+    if owner:
+        user32.ShowWindow(owner, SW_MINIMIZE)
+
+
+# The phone app's icon (192x192 PNG, base64).
+PHONE_ICON_PNG = (
+    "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"
+)
+
+
+# --- PHONE: control the helper and watch the characters from a phone --------
+# The helper serves a small web app on your home network. Open it in the
+# phone's browser (address and PIN in the overlay's PHONE window) and add it
+# to the home screen. The PIN is asked once per phone; the phone then gets a
+# token that stays valid until you press "New PIN".
+# Pictures: Windows only lets us capture the game that's in front, so the
+# phone shows that one live and the others as they last looked.
+
+PHONE_SETTINGS_PATH = os.path.join(SCRIPT_DIR, "phone.json")
+PHONE_PORT = 8765
+PHONE_SHOT_WIDTH = 960  # px wide pictures of the game screen for the phone
+PHONE_STREAM_FPS = 15  # game screen pictures a second while a phone watches
+PHONE_PREVIEW_SECONDS = 0.5  # how often the MULTIBAR previews are pictured
+PHONE_JPEG_QUALITY = 70  # 0-100: picture quality (higher = bigger, slower over Wi-Fi)
+PHONE_IDLE_SECONDS = 15  # stop taking pictures this long after the phone's last visit
+PHONE_MAX_PIN_TRIES = 5  # wrong PINs in a row before a 60 s lockout
+
+phone_shots = {}  # game window -> (time.time() taken, PNG bytes): full game screen
+phone_previews = {}  # game window -> (time.time() taken, PNG bytes): its live MULTIBAR preview
+phone_last_seen = LatestValue()  # time.monotonic() of the phone's last request
+# A random code that only this run of the helper knows, so it can tell its own
+# phone server apart from another program listening on the same port.
+PHONE_INSTANCE = os.urandom(16).hex()
+phone_server = LatestValue()  # the running server, or None
+
+
+def _load_phone_settings():
+    try:
+        with open(PHONE_SETTINGS_PATH, encoding="utf-8") as f:
+            settings = json.load(f)
+        if isinstance(settings, dict) and isinstance(settings.get("pin"), str):
+            settings.setdefault("tokens", [])
+            settings.setdefault("enabled", False)
+            settings.setdefault("internet", False)
+            return settings
+    except (OSError, ValueError):
+        pass
+    return {"pin": _new_pin(), "tokens": [], "enabled": False}
+
+
+def _new_pin():
+    import secrets
+    return f"{secrets.randbelow(1000000):06d}"
+
+
+def save_phone_settings():
+    temp_path = PHONE_SETTINGS_PATH + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(phone_settings, f, indent=1)
+    os.replace(temp_path, PHONE_SETTINGS_PATH)
+
+
+phone_settings = _load_phone_settings()
+
+
+def new_phone_pin():
+    """New PIN: phones that already logged in must enter it again."""
+    phone_settings["pin"] = _new_pin()
+    phone_settings["tokens"] = []
+    save_phone_settings()
+    print("PHONE: new PIN - phones must log in again.")
+
+
+def local_addresses():
+    """This PC's addresses on the home network (for the phone to open)."""
+    import socket
+    found = []
+    try:  # the address used to reach the internet (nothing is sent)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            found.append(s.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            found.append(info[4][0])
+    except OSError:
+        pass
+    return [a for i, a in enumerate(found) if a not in found[:i] and not a.startswith("127.")]
+
+
+class _GdiplusStartupInput(ctypes.Structure):
+    _fields_ = [("GdiplusVersion", ctypes.c_uint32), ("DebugEventCallback", ctypes.c_void_p),
+                ("SuppressBackgroundThread", wt.BOOL), ("SuppressExternalCodecs", wt.BOOL)]
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+    @classmethod
+    def parse(cls, text):
+        import uuid
+        u = uuid.UUID(text)
+        return cls(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+
+
+class _EncoderParameter(ctypes.Structure):
+    _fields_ = [("Guid", _GUID), ("NumberOfValues", ctypes.c_ulong),
+                ("Type", ctypes.c_ulong), ("Value", ctypes.c_void_p)]
+
+
+class _EncoderParameters(ctypes.Structure):
+    _fields_ = [("Count", ctypes.c_uint), ("Parameter", _EncoderParameter * 1)]
+
+
+_JPEG_ENCODER = _GUID.parse("557CF401-1A04-11D3-9A73-0000F81EF32E")
+_ENCODER_QUALITY = _GUID.parse("1D5BE4B5-FA4A-452D-9CDD-5DB35105E7EB")
+_gdiplus = None
+_gdiplus_lock = threading.Lock()
+
+
+def _gdiplus_dll():
+    """GDI+ (Windows' own picture library), started once."""
+    global _gdiplus
+    if _gdiplus is None:
+        dll = ctypes.WinDLL("gdiplus")
+        dll.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_size_t),
+                                       ctypes.POINTER(_GdiplusStartupInput), ctypes.c_void_p]
+        dll.GdipCreateBitmapFromScan0.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                                  ctypes.c_int, ctypes.c_void_p,
+                                                  ctypes.POINTER(ctypes.c_void_p)]
+        dll.GdipSaveImageToStream.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                              ctypes.POINTER(_GUID),
+                                              ctypes.POINTER(_EncoderParameters)]
+        dll.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+        token = ctypes.c_size_t()
+        startup = _GdiplusStartupInput(1, None, False, False)
+        if dll.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
+            raise OSError("GDI+ didn't start")
+        ole32 = ctypes.WinDLL("ole32")
+        ole32.CreateStreamOnHGlobal.argtypes = [ctypes.c_void_p, wt.BOOL, ctypes.POINTER(ctypes.c_void_p)]
+        ole32.GetHGlobalFromStream.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GlobalSize.argtypes = [ctypes.c_void_p]
+        kernel.GlobalSize.restype = ctypes.c_size_t
+        kernel.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel.GlobalLock.restype = ctypes.c_void_p
+        kernel.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        _gdiplus = (dll, ole32, kernel)
+    return _gdiplus
+
+
+def encode_jpeg(width, height, bgra, quality=70):
+    """Encode BGRA pixels (top row first) as a JPEG file (bytes) - much
+    smaller and quicker than PNG, for sending pictures to the phone."""
+    with _gdiplus_lock:
+        dll, ole32, kernel = _gdiplus_dll()
+        pixels = ctypes.create_string_buffer(bgra, len(bgra))
+        bitmap = ctypes.c_void_p()
+        if dll.GdipCreateBitmapFromScan0(width, height, width * 4, 0x22009,  # 32bppRGB
+                                         pixels, ctypes.byref(bitmap)) != 0:
+            raise OSError("GDI+ couldn't make the picture")
+        stream = ctypes.c_void_p()
+        try:
+            if ole32.CreateStreamOnHGlobal(None, True, ctypes.byref(stream)) != 0:
+                raise OSError("no memory stream")
+            value = ctypes.c_ulong(quality)
+            params = _EncoderParameters(1)
+            params.Parameter[0] = _EncoderParameter(_ENCODER_QUALITY, 1, 4,  # 4 = long
+                                                    ctypes.cast(ctypes.byref(value), ctypes.c_void_p))
+            if dll.GdipSaveImageToStream(bitmap, stream, ctypes.byref(_JPEG_ENCODER),
+                                         ctypes.byref(params)) != 0:
+                raise OSError("JPEG encoding failed")
+            memory = ctypes.c_void_p()
+            ole32.GetHGlobalFromStream(stream, ctypes.byref(memory))
+            size = kernel.GlobalSize(memory)
+            address = kernel.GlobalLock(memory)
+            try:
+                return ctypes.string_at(address, size)
+            finally:
+                kernel.GlobalUnlock(memory)
+        finally:
+            dll.GdipDisposeImage(bitmap)
+            if stream:  # IUnknown::Release is the third function of the stream
+                release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(
+                    ctypes.cast(stream, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0][2])
+                release(stream)
+
+
+gdi32.SetBrushOrgEx.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+
+
+def capture_scaled(x, y, w, h, out_w, out_h):
+    """A w x h screen rectangle shrunk smoothly to out_w x out_h (BGRA)."""
+    screen_dc = user32.GetDC(None)
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, out_w, out_h)
+    old = gdi32.SelectObject(mem_dc, bitmap)
+    try:
+        gdi32.SetStretchBltMode(mem_dc, 4)  # HALFTONE: smooth shrinking
+        gdi32.SetBrushOrgEx(mem_dc, 0, 0, None)
+        gdi32.StretchBlt(mem_dc, 0, 0, out_w, out_h, screen_dc, x, y, w, h,
+                         SRCCOPY | CAPTUREBLT)
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        header.biWidth, header.biHeight = out_w, -out_h
+        header.biPlanes, header.biBitCount, header.biCompression = 1, 32, BI_RGB
+        pixels = ctypes.create_string_buffer(out_w * out_h * 4)
+        if not gdi32.GetDIBits(mem_dc, bitmap, 0, out_h, pixels,
+                               ctypes.byref(header), DIB_RGB_COLORS):
+            raise OSError("GetDIBits failed")
+        return out_w, out_h, pixels.raw
+    finally:
+        gdi32.SelectObject(mem_dc, old)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(None, screen_dc)
+
+
+def phone_loop(stop_event):
+    """Run the phone server while it's turned on. While a phone is watching:
+    stream the game in use about PHONE_STREAM_FPS times a second (the game
+    in front itself, or its live MULTIBAR preview when it's in the
+    background), and every PHONE_PREVIEW_SECONDS picture every MULTIBAR
+    preview, so the phone sees all characters live."""
+    if phone_settings.get("enabled"):
+        start_phone_server()
+        if phone_settings.get("internet"):
+            start_tunnel()
+    next_previews = next_origin_check = 0.0
+    while not stop_event.is_set():
+        started = time.monotonic()
+        release_stuck_phone_drag()
+        if started >= next_origin_check:
+            next_origin_check = started + 10
+            check_tunnel_origin()
+        seen = phone_last_seen.get()
+        if not (phone_server.get() and seen and started - seen < PHONE_IDLE_SECONDS):
+            stop_event.wait(0.25)
+            continue
+        tiles = multibar_tiles.get() or []
+        front = user32.GetForegroundWindow()
+        try:
+            if front in game_windows():
+                gx, gy, gw, gh = game_client_rect(front)
+                out_h = max(1, round(gh * PHONE_SHOT_WIDTH / gw))
+                frame = encode_jpeg(*capture_scaled(gx, gy, gw, gh, PHONE_SHOT_WIDTH, out_h),
+                                    quality=PHONE_JPEG_QUALITY)
+                phone_shots[front] = (time.time(), frame)
+                publish_phone_frame(front, frame)
+            else:
+                # The game in use is in the background: stream its preview.
+                tile = next((t for t in tiles if t[0] == game_hwnd()), None)
+                if tile:
+                    frame = encode_jpeg(*capture_region(*tile[1:]), quality=PHONE_JPEG_QUALITY)
+                    publish_phone_frame(tile[0], frame)
+        except Exception as e:  # never let one bad picture stop the phone
+            print(f"PHONE: picture failed: {e}")
+        if started >= next_previews:
+            next_previews = started + PHONE_PREVIEW_SECONDS
+            for hwnd, x, y, w, h in tiles:
+                try:
+                    phone_previews[hwnd] = (time.time(), encode_jpeg(
+                        *capture_region(x, y, w, h), quality=PHONE_JPEG_QUALITY))
+                except Exception as e:
+                    print(f"PHONE: preview failed: {e}")
+        stop_event.wait(max(0.0, 1 / PHONE_STREAM_FPS - (time.monotonic() - started)))
+    _phone_right_up()
+    stop_tunnel()
+    stop_phone_server()
+
+
+_phone_frame = {"seq": 0, "game": None, "jpeg": None}
+_phone_frame_ready = threading.Condition()
+
+
+def publish_phone_frame(game, jpeg):
+    """Hand a new frame to every phone that's streaming."""
+    with _phone_frame_ready:
+        _phone_frame.update(seq=_phone_frame["seq"] + 1, game=game, jpeg=jpeg)
+        _phone_frame_ready.notify_all()
+
+def _phone_state():
+    front = user32.GetForegroundWindow()
+    in_use = game_hwnd()
+    now = time.time()
+    games = []
+    for n, hwnd in enumerate(game_windows(), 1):
+        shot = phone_shots.get(hwnd)
+        preview = phone_previews.get(hwnd)
+        games.append({"id": int(hwnd), "name": character_names.get(hwnd) or f"Game {n}",
+                      "named": hwnd in character_names,
+                      "front": hwnd == front, "in_use": hwnd == in_use,
+                      "shot": round(shot[0], 2) if shot else None,
+                      "shot_age": round(now - shot[0]) if shot else None,
+                      "preview": round(preview[0], 2) if preview else None,
+                      "preview_age": round(now - preview[0]) if preview else None})
+    expiry = license_expiry.get()
+    status = ocr_status.get()
+    settings = spam_settings.get()
+    return {
+        "games": games,
+        "multibar_open": bool(multibar_tiles.get()),
+        "target": current_target.get() if status == "on" else None,
+        "ocr": status,
+        "toggles": {"spam": spam_on.is_set(), "retaliate": retaliate_on.is_set(),
+                    "ress": ress_on.is_set(), "party": party_on.is_set()},
+        "spam_keys": " ".join(k for k in settings["keys"] if k),
+        "interval_ms": settings["interval_ms"],
+        # Everything SPAMEDIT edits, for the phone's Spam settings.
+        "spam": {"keys": settings["keys"], "interval_ms": settings["interval_ms"],
+                 "windows": settings.get("windows", {}),
+                 "min_ms": SPAM_MIN_INTERVAL_MS, "max_ms": SPAM_MAX_INTERVAL_MS},
+        "inviting": _typing_lock.locked(),
+        "license_days": (expiry - datetime.date.today()).days if expiry else None,
+    }
+
+
+_phone_drag = {"held": False, "last": 0.0}  # right button held by a phone press-and-drag
+_phone_drag_lock = threading.Lock()
+PHONE_DRAG_TIMEOUT = 3.0  # release the right button if the phone goes quiet this long
+
+
+def _phone_right_up():
+    with _phone_drag_lock:
+        if _phone_drag["held"]:
+            _phone_drag["held"] = False
+            send_inputs([mouse_input(MOUSEEVENTF_RIGHTUP)])
+
+
+def release_stuck_phone_drag():
+    """Let go of the right button if the phone stopped sending (lost
+    connection mid-drag), so it never stays pressed on the PC."""
+    if _phone_drag["held"] and time.monotonic() - _phone_drag["last"] > PHONE_DRAG_TIMEOUT:
+        print("PHONE: no word from the phone during a drag - releasing the right button.")
+        _phone_right_up()
+
+
+def _phone_pointer(body):
+    """Press-and-hold on the phone's game screen: "rdown" presses and holds
+    the right button at x, y (0..1 across the picture), "move" moves the
+    mouse by dx, dy (fractions of the picture - relative moves, which is what
+    the game's camera turning reads), "rup" lets go."""
+    kind = body.get("kind")
+    hwnd = game_hwnd()
+    if hwnd not in game_windows():
+        return "No game to click in."
+    gx, gy, gw, gh = game_client_rect(hwnd)
+    if kind == "rdown":
+        try:
+            fx, fy = float(body["x"]), float(body["y"])
+        except (KeyError, TypeError, ValueError):
+            return "Bad press."
+        if not (0 <= fx <= 1 and 0 <= fy <= 1):
+            return "Bad press."
+        _phone_right_up()  # a press we never heard the end of
+        if user32.GetForegroundWindow() != hwnd:
+            switch_to_game(hwnd)
+            time.sleep(0.15)
+        move_mouse(gx + min(gw - 1, round(fx * gw)), gy + min(gh - 1, round(fy * gh)))
+        with _phone_drag_lock:
+            send_inputs([mouse_input(MOUSEEVENTF_RIGHTDOWN)])
+            _phone_drag.update(held=True, last=time.monotonic())
+        return None
+    if kind == "move":
+        try:
+            dx, dy = round(float(body["dx"]) * gw), round(float(body["dy"]) * gh)
+        except (KeyError, TypeError, ValueError):
+            return "Bad move."
+        if _phone_drag["held"] and (dx or dy):
+            _phone_drag["last"] = time.monotonic()
+            send_inputs([mouse_input(MOUSEEVENTF_MOVE, max(-4000, min(4000, dx)),
+                                     max(-4000, min(4000, dy)))])
+        return None
+    if kind == "rup":
+        _phone_right_up()
+        return None
+    return "Bad pointer event."
+
+
+def _phone_click(body):
+    """A tap on the game screen in the phone app: click the same spot of the
+    game being streamed (bringing it to the front first if needed). x and y
+    are 0..1 across the picture; right=True for a long press."""
+    try:
+        fx, fy = float(body["x"]), float(body["y"])
+    except (KeyError, TypeError, ValueError):
+        return "Bad click."
+    if not (0 <= fx <= 1 and 0 <= fy <= 1):
+        return "Bad click."
+    hwnd = game_hwnd()
+    if hwnd not in game_windows():
+        return "No game to click in."
+    if user32.GetForegroundWindow() != hwnd:
+        switch_to_game(hwnd)
+        time.sleep(0.15)  # let it come to the front
+    gx, gy, gw, gh = game_client_rect(hwnd)
+    x, y = gx + min(gw - 1, round(fx * gw)), gy + min(gh - 1, round(fy * gh))
+    click(x, y, right=bool(body.get("right")))
+    return None
+
+
+def _phone_spam_settings(body):
+    """The phone's Spam settings: the same as SPAMEDIT - the Spam keys, the
+    time between keys, and each character's keys for "Other windows".
+    Nothing is saved if anything can't be used; the error says what."""
+    current = spam_settings.get()
+    keys = body.get("keys", current["keys"])
+    if not isinstance(keys, list) or len(keys) > SPAM_SLOTS:
+        return "Bad keys."
+    keys = [str(k).strip() for k in keys] + [""] * (SPAM_SLOTS - len(keys))
+    bad = [k for k in keys if k and spam_key_vk(k) is None]
+    if bad:
+        return f"Can't press {', '.join(bad)} - use 1 character or F1-F12."
+    keys = [k.upper() if len(k) > 1 else k for k in keys]
+    try:
+        interval = int(body.get("interval_ms", current["interval_ms"]))
+    except (TypeError, ValueError):
+        return "The time between keys must be a number."
+    if not SPAM_MIN_INTERVAL_MS <= interval <= SPAM_MAX_INTERVAL_MS:
+        return f"Time between keys: {SPAM_MIN_INTERVAL_MS}-{SPAM_MAX_INTERVAL_MS} ms."
+    windows = dict(current.get("windows", {}))
+    sent = body.get("windows", {})
+    if not isinstance(sent, dict):
+        return "Bad windows."
+    for name, entry in sent.items():
+        if not isinstance(entry, dict):
+            return "Bad windows."
+        text = str(entry.get("keys", "")).strip()[:100]
+        if not parse_key_list(text)[1]:
+            return f"{name}: can't press all of \"{text}\" - use e.g. 1234567890 or 1 2 F1."
+        windows[str(name)[:40]] = {"on": bool(entry.get("on")), "keys": text}
+    settings = {"keys": keys, "interval_ms": interval, "windows": windows}
+    spam_settings.set(settings)
+    try:
+        save_spam_settings(settings)
+    except OSError as e:
+        return f"Couldn't save: {e}"
+    ticked = [n for n, w in windows.items() if w["on"]]
+    print(f"PHONE: spam settings - keys {' '.join(k for k in keys if k) or 'none'}, "
+          f"every {interval} ms; other windows: {', '.join(ticked) or 'none'}.")
+    return None
+
+
+def _phone_action(action, game=None, body=None):
+    """What the phone's buttons do - the same as the overlay's."""
+    if action == "switch":
+        hwnd = next((h for h in game_windows() if int(h) == game), None)
+        if not hwnd:
+            return "That game isn't open any more."
+        switch_to_game(hwnd)
+        return None
+    if action == "multibar":
+        ui_requests.append("open multibar")
+        return None
+    if action == "click":
+        return _phone_click(body or {})
+    if action == "pointer":
+        return _phone_pointer(body or {})
+    if action == "spam_settings":
+        return _phone_spam_settings(body or {})
+    actions = {"spam": spam, "retaliate": retaliate, "ress": auto_ress,
+               "party": auto_party, "invite_cp": invite_cp}
+    if action not in actions:
+        return "Unknown button."
+    print(f"PHONE: {action}")
+    actions[action]()
+    return None
+
+
+def _make_phone_handler():
+    import http.server
+    import secrets
+    from urllib.parse import urlparse, parse_qs
+
+    tries = {"wrong": 0, "locked_until": 0.0}
+    icon = base64.b64decode("".join(PHONE_ICON_PNG))
+    manifest = json.dumps({
+        "name": "L2 Helper", "short_name": "L2 Helper", "start_url": "/",
+        "display": "standalone", "background_color": "#0e0f11", "theme_color": "#0e0f11",
+        "icons": [{"src": "/icon.png", "sizes": "192x192", "type": "image/png"}],
+    }).encode()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "L2Helper"
+
+        def log_message(self, *args):
+            pass  # keep the console quiet
+
+        def _send(self, code, body, kind="application/json", cache=False):
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body).encode()
+            elif isinstance(body, str):
+                body = body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=86400" if cache else "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authorized(self, query):
+            token = self.headers.get("X-Token") or (query.get("t") or [""])[0]
+            ok = bool(token) and any(hmac.compare_digest(token, t)
+                                     for t in phone_settings["tokens"])
+            if ok:
+                phone_last_seen.set(time.monotonic())
+            return ok
+
+        def _body(self):
+            try:
+                length = min(int(self.headers.get("Content-Length") or 0), 4096)
+                return json.loads(self.rfile.read(length) or b"{}")
+            except ValueError:
+                return {}
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            query = parse_qs(url.query)
+            if url.path in ("/", "/index.html"):
+                return self._send(200, PHONE_APP_HTML, "text/html; charset=utf-8")
+            if url.path == "/manifest.json":
+                return self._send(200, manifest, "application/manifest+json", cache=True)
+            if url.path in ("/icon.png", "/favicon.ico"):
+                return self._send(200, icon, "image/png", cache=True)
+            if url.path == "/api/instance" and self.client_address[0] != "127.0.0.1" \
+                    and self.client_address[0] not in local_addresses():
+                return self._send(404, {"error": "not found"})  # only for the helper itself
+            if url.path == "/api/instance":
+                return self._send(200, PHONE_INSTANCE, "text/plain")
+            if not self._authorized(query):
+                return self._send(401, {"error": "login"})
+            if url.path == "/api/state":
+                return self._send(200, _phone_state())
+            if url.path == "/api/stream.mjpg":
+                return self._stream()
+            m = re.fullmatch(r"/api/(shot|preview)/(\d+)\.jpg", url.path)
+            if m:
+                pictures = phone_shots if m.group(1) == "shot" else phone_previews
+                shot = next((s for h, s in list(pictures.items()) if int(h) == int(m.group(2))), None)
+                if not shot:
+                    return self._send(404, {"error": "no picture yet"})
+                return self._send(200, shot[1], "image/jpeg")
+            return self._send(404, {"error": "not found"})
+
+        def _stream(self):
+            """The game screen as a live MJPEG stream: an endless series of
+            JPEG frames that the phone's <img> shows as they arrive."""
+            server = phone_server.get()
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            seq = -1
+            try:
+                while phone_server.get() is server:
+                    with _phone_frame_ready:
+                        _phone_frame_ready.wait_for(lambda: _phone_frame["seq"] != seq, timeout=2)
+                        seq, jpeg = _phone_frame["seq"], _phone_frame["jpeg"]
+                    phone_last_seen.set(time.monotonic())  # keep the pictures coming
+                    if not jpeg:
+                        continue
+                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                     + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+                    self.wfile.flush()
+            except (ConnectionError, OSError):
+                pass  # the phone went away
+
+        def do_POST(self):
+            url = urlparse(self.path)
+            body = self._body()
+            if url.path == "/api/login":
+                now = time.monotonic()
+                if now < tries["locked_until"]:
+                    wait = max(1, round((tries["locked_until"] - now) / 60))
+                    return self._send(429, {"error": f"Too many wrong PINs - try again in {wait} min."})
+                if hmac.compare_digest(str(body.get("pin", "")).strip(), phone_settings["pin"]):
+                    tries["wrong"] = tries["locks"] = 0
+                    token = secrets.token_hex(16)
+                    phone_settings["tokens"] = (phone_settings["tokens"] + [token])[-10:]
+                    save_phone_settings()
+                    print(f"PHONE: a phone logged in from {self.client_address[0]}.")
+                    return self._send(200, {"token": token})
+                tries["wrong"] += 1
+                if tries["wrong"] >= PHONE_MAX_PIN_TRIES:
+                    # Each lockout in a row lasts twice as long (1 min, 2, 4 ... up to
+                    # 1 hour), so guessing the PIN from the internet takes years.
+                    tries["locks"] = tries.get("locks", 0) + 1
+                    wait = min(3600, 60 * 2 ** (tries["locks"] - 1))
+                    tries["wrong"], tries["locked_until"] = 0, now + wait
+                    print(f"PHONE: too many wrong PINs - logins locked for {wait // 60} min.")
+                return self._send(403, {"error": "Wrong PIN."})
+            if not self._authorized(parse_qs(url.query)):
+                return self._send(401, {"error": "login"})
+            if url.path == "/api/action":
+                game = body.get("game")
+                error = _phone_action(str(body.get("action", "")),
+                                      int(game) if isinstance(game, (int, str)) and str(game).isdigit() else None,
+                                      body)
+                return self._send(400 if error else 200, {"error": error} if error else _phone_state())
+            return self._send(404, {"error": "not found"})
+
+    return Handler
+
+
+def start_phone_server():
+    """Turn the phone server on (and remember that for the next start)."""
+    if phone_server.get():
+        return True
+    import http.server
+    try:
+        server = http.server.ThreadingHTTPServer(("0.0.0.0", PHONE_PORT), _make_phone_handler())
+    except OSError as e:
+        print(f"PHONE: can't start on port {PHONE_PORT}: {e}")
+        return False
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, name="phone-server", daemon=True).start()
+    phone_server.set(server)
+    if not phone_settings.get("enabled"):
+        phone_settings["enabled"] = True
+        save_phone_settings()
+    print(f"PHONE: on - open http://{(local_addresses() or ['this-pc'])[0]}:{PHONE_PORT} "
+          f"on your phone (PIN {phone_settings['pin']}).")
+    return True
+
+
+def stop_phone_server(remember=False):
+    server = phone_server.get()
+    if server:
+        phone_server.set(None)
+        server.shutdown()
+        server.server_close()
+        print("PHONE: off.")
+    if remember and phone_settings.get("enabled"):
+        phone_settings["enabled"] = False
+        save_phone_settings()
+
+
+# --- PHONE over the internet: a Cloudflare quick tunnel -----------------------
+# cloudflared.exe (Cloudflare's free tunnel program, shipped next to the
+# helper) gives the phone server a random https://....trycloudflare.com link
+# that works from anywhere - no account and no router settings. The link is
+# new every time the tunnel starts; the PHONE window shows it.
+
+CLOUDFLARED_PATHS = [os.path.join(SCRIPT_DIR, "cloudflared.exe"),
+                     os.path.join(SCRIPT_DIR, "tools", "cloudflared", "cloudflared.exe")]
+tunnel_url = LatestValue()  # the current https link, or None
+tunnel_status = LatestValue()  # "off", "starting", "on", or why it failed
+tunnel_status.set("off")
+_tunnel = {"process": None}
+_tunnel_job = None
+
+
+def cloudflared_path():
+    return next((p for p in CLOUDFLARED_PATHS if os.path.isfile(p)), None)
+
+
+def _helper_answers(base):
+    """True if `base` (http://host:port) is really this helper's phone server:
+    another program can listen on the same port for one address (e.g. a test
+    web server on 127.0.0.1:8765), and the tunnel must never publish that."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(base + "/api/instance", timeout=2) as resp:
+            return resp.read().decode() == PHONE_INSTANCE
+    except (OSError, ValueError):
+        return False
+
+
+def tunnel_origin():
+    """The address the tunnel should forward to: the first one where this
+    helper's server (not another program) answers, or None."""
+    for host in ["127.0.0.1"] + local_addresses():
+        base = f"http://{host}:{PHONE_PORT}"
+        if _helper_answers(base):
+            return base
+    return None
+
+
+def _kill_with_helper(process):
+    """Put the process in a Windows job that's closed when the helper ends,
+    however it ends - so cloudflared never keeps running on its own."""
+    global _tunnel_job
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = wt.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+    k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class BASIC_LIMITS(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong), ("LimitFlags", wt.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wt.DWORD),
+                    ("SchedulingClass", wt.DWORD)]
+
+    class EXTENDED_LIMITS(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", BASIC_LIMITS), ("IoInfo", IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    if _tunnel_job is None:
+        job = k32.CreateJobObjectW(None, None)
+        limits = EXTENDED_LIMITS()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+        _tunnel_job = job
+    k32.AssignProcessToJobObject(_tunnel_job, int(process._handle))
+
+
+def start_tunnel():
+    """Internet on: start the phone server (if needed) and the tunnel."""
+    if _tunnel["process"] and _tunnel["process"].poll() is None:
+        return True
+    exe = cloudflared_path()
+    if not exe:
+        tunnel_status.set("cloudflared.exe is missing")
+        print("PHONE: cloudflared.exe isn't next to the helper - internet access can't start.")
+        return False
+    if not start_phone_server():
+        tunnel_status.set("the phone server didn't start")
+        return False
+    origin = tunnel_origin()
+    if not origin:
+        tunnel_status.set(f"port {PHONE_PORT} is used by another program")
+        print(f"PHONE: internet access NOT started - another program answers on port "
+              f"{PHONE_PORT}, and the tunnel would publish it instead of the helper.")
+        return False
+    import subprocess
+    tunnel_url.set(None)
+    tunnel_status.set("starting")
+    _tunnel["origin"] = origin
+    try:
+        process = subprocess.Popen(
+            [exe, "tunnel", "--no-autoupdate", "--url", origin],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+            creationflags=0x08000000)  # CREATE_NO_WINDOW
+    except OSError as e:
+        tunnel_status.set(f"couldn't start ({e})")
+        return False
+    try:
+        _kill_with_helper(process)
+    except OSError:
+        pass
+    _tunnel["process"] = process
+    threading.Thread(target=_read_tunnel_output, args=(process,), name="tunnel", daemon=True).start()
+    if not phone_settings.get("internet"):
+        phone_settings["internet"] = True
+        save_phone_settings()
+    print("PHONE: starting internet access (Cloudflare tunnel)...")
+    return True
+
+
+TUNNEL_RETRY_SECONDS = (10, 30, 60)  # waits before trying again after the tunnel stops
+
+
+def _read_tunnel_output(process):
+    """cloudflared prints its link (and its problems) to stderr. If it stops
+    on its own (a network hiccup, Cloudflare busy...), try again after a
+    while - unless Internet was turned off meanwhile."""
+    errors = []
+    for raw in process.stderr:
+        line = raw.decode("utf-8", "replace").strip()
+        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+        if m and tunnel_url.get() != m.group(0):
+            tunnel_url.set(m.group(0))
+            tunnel_status.set("on")
+            _tunnel["failures"] = 0
+            print(f"PHONE: internet link {m.group(0)}")
+        elif " ERR " in line or " FTL " in line:
+            errors.append(re.sub(r"^\S+\s+", "", line)[:200])
+            if tunnel_status.get() == "starting":
+                tunnel_status.set("starting (retrying)")
+    if _tunnel["process"] is process:  # it stopped by itself, not by stop_tunnel()
+        _tunnel["process"] = None
+        tunnel_url.set(None)
+        failures = _tunnel.get("failures", 0)
+        _tunnel["failures"] = failures + 1
+        wait = TUNNEL_RETRY_SECONDS[min(failures, len(TUNNEL_RETRY_SECONDS) - 1)]
+        reason = errors[-1] if errors else f"cloudflared exited (code {process.wait()})"
+        print(f"PHONE: the internet tunnel stopped: {reason} - trying again in {wait} s.")
+        tunnel_status.set(f"stopped - trying again in {wait} s")
+
+        def retry():
+            if phone_settings.get("internet") and not _tunnel["process"] and phone_server.get():
+                start_tunnel()
+
+        timer = threading.Timer(wait, retry)
+        timer.daemon = True
+        timer.start()
+
+
+def check_tunnel_origin():
+    """While the tunnel runs: make sure it still reaches this helper (and not
+    another program that started on the same port); close it if not."""
+    origin = _tunnel.get("origin")
+    if _tunnel["process"] and origin and not _helper_answers(origin):
+        print(f"PHONE: {origin} isn't answered by the helper any more - closing internet access.")
+        stop_tunnel()
+        tunnel_status.set(f"closed - port {PHONE_PORT} is used by another program")
+
+
+def stop_tunnel(remember=False):
+    process = _tunnel["process"]
+    _tunnel["process"] = None
+    tunnel_url.set(None)
+    tunnel_status.set("off")
+    if process and process.poll() is None:
+        process.terminate()
+        print("PHONE: internet access off.")
+    if remember and phone_settings.get("internet"):
+        phone_settings["internet"] = False
+        save_phone_settings()
+
+
+class PhoneWindow:
+    """PHONE window: turn the phone server on or off, and see the address
+    and PIN to use on the phone."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay, self._on_close = overlay, on_close
+        top = self.window = tk.Toplevel(overlay.root)
+        top.title("Phone")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=overlay.BG, highlightthickness=1,
+                      highlightbackground=overlay.BORDER, highlightcolor=overlay.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("phone", OVERLAY_SCALE))
+        self._build()
+        self._grip = ResizeGrip(top, self._o, lambda: self._o.scale, self._rescale,
+                                "phone", OVERLAY_SCALE_RANGE, step=0.05, proportional=True)
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        self._poll()
+
+    def _rescale(self, scale):
+        self._o.scale = scale
+        for child in self.window.winfo_children():
+            if child is not self._grip.widget:
+                child.destroy()
+        self._build()
+        self._grip.restyle(self._o)
+
+    def _build(self):
+        o, top = self._o, self.window
+        o._header(top, "Phone", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        panel = tk.Frame(body, bg=o.FIELD, padx=o._px(12), pady=o._px(8),
+                         highlightthickness=1, highlightbackground=o.FIELD_BORDER)
+        panel.pack(fill="x")
+        panel.columnconfigure(1, weight=1)
+        self._values = {}
+        for row, name in enumerate(("Status", "Open", "Internet", "PIN", "Phone")):
+            tk.Label(panel, text=name, bg=o.FIELD, fg=o.LABEL, font=o._font(9)).grid(
+                row=row, column=0, sticky="nw", pady=o._px(1), padx=(0, o._px(10)))
+            value = tk.Label(panel, text="—", bg=o.FIELD, fg=o.GOLD, anchor="e", justify="right",
+                             font=o._font(12 if name == "PIN" else 9, bold=name == "PIN"))
+            value.grid(row=row, column=1, sticky="e", pady=o._px(1))
+            self._values[name] = value
+        tk.Label(body, text="Same Wi-Fi: use the Open address. Anywhere else: turn Internet on "
+                            "and use its https link (it changes each time the helper starts).",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(250),
+                 justify="left").pack(anchor="w", pady=(o._px(6), 0))
+        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons.pack(fill="x", pady=(o._px(6), o._px(4)))
+        gap = o._px(4)
+        self._power = o._button(buttons, "", self._toggle_server, primary=True)
+        self._power.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        o._button(buttons, "New PIN", new_phone_pin).pack(side="left", fill="x", expand=True)
+        internet = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        internet.pack(fill="x", pady=(0, o._px(4)))
+        self._internet = o._button(internet, "", self._toggle_internet)
+        self._internet.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        o._button(internet, "Copy link", self._copy_link).pack(side="left", fill="x", expand=True)
+        done = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        done.pack(fill="x", pady=(0, o._px(10)))
+        o._button(done, "Done", self.close).pack(fill="x")
+
+    def _toggle_server(self):
+        if phone_server.get():
+            stop_tunnel()
+            stop_phone_server(remember=True)
+        else:
+            start_phone_server()
+
+    def _toggle_internet(self):
+        if _tunnel["process"]:
+            stop_tunnel(remember=True)
+        else:
+            start_tunnel()
+
+    def _copy_link(self):
+        """Copy the internet link (or the home address) to the clipboard."""
+        link = tunnel_url.get() or next(
+            (f"http://{a}:{PHONE_PORT}" for a in local_addresses()), "")
+        if link:
+            self.window.clipboard_clear()
+            self.window.clipboard_append(link)
+            print(f"PHONE: copied {link}")
+
+    def _poll(self):
+        o = self._o
+        on = bool(phone_server.get())
+        addresses = local_addresses()
+        self._values["Status"].configure(text="on" if on else "off", fg=o.GREEN if on else o.RED)
+        self._values["Open"].configure(
+            text="\n".join(f"http://{a}:{PHONE_PORT}" for a in addresses) if on else "—")
+        status, link = tunnel_status.get(), tunnel_url.get()
+        self._values["Internet"].configure(
+            text=link or status, fg=o.GREEN if link else o.RED if status not in ("off", "starting") else o.DIM)
+        self._internet.configure(text="Internet off" if _tunnel["process"] else "Internet on")
+        self._values["PIN"].configure(text=phone_settings["pin"])
+        seen = phone_last_seen.get()
+        if seen and time.monotonic() - seen < 5:
+            self._values["Phone"].configure(text="connected", fg=o.GREEN)
+        else:
+            self._values["Phone"].configure(text="not connected", fg=o.DIM)
+        self._power.configure(text="Turn off" if on else "Turn on")
+        self._after = self.window.after(500, self._poll)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        self.window.after_cancel(self._after)
+        self.window.destroy()
+        self._on_close()
+
+
+PHONE_APP_HTML = r"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e0f11">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.png">
+<title>L2 Helper</title>
+<style>
+  :root { --bg:#0e0f11; --card:#16171a; --edge:#24262b; --text:#e8e8ea; --soft:#b4b7bf;
+          --muted:#6f727b; --accent:#d08a4e; --green:#6fbf73; --red:#d9695a; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; background:var(--bg); color:var(--text);
+               font:15px/1.4 "Segoe UI", Roboto, system-ui, sans-serif; }
+  body { padding:10px 12px calc(20px + env(safe-area-inset-bottom)); max-width:900px; margin:0 auto; }
+  header { display:flex; align-items:center; gap:10px; padding:2px 0 10px; }
+  header img { width:30px; height:30px; border-radius:50%; }
+  header h1 { font-size:17px; margin:0; font-weight:700; letter-spacing:.5px; flex:1; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); display:inline-block; flex:none; }
+  .dot.on { background:var(--green); } .dot.off { background:var(--red); } .dot.cu { background:var(--accent); }
+  .small { color:var(--muted); font-size:12px; }
+  .card { background:var(--card); border:1px solid var(--edge); border-radius:12px; padding:12px; margin-bottom:12px; }
+  .label { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:1.2px; margin:0 2px 8px; }
+  .screen { position:relative; background:#0b0c0e; border:1px solid var(--edge); border-radius:12px;
+            overflow:hidden; aspect-ratio:16/9; margin-bottom:8px; display:flex; align-items:center; justify-content:center; }
+  .screen img { width:100%; height:100%; object-fit:contain; display:block;
+                -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; pointer-events:none; }
+  .screen { touch-action:none; -webkit-user-select:none; user-select:none; }
+  .tap { position:absolute; width:34px; height:34px; margin:-17px 0 0 -17px; border-radius:50%;
+         border:2px solid var(--accent); pointer-events:none; animation:tap .45s ease-out forwards; }
+  .tap.right { border-color:#7fb0ff; }
+  .tap.hold { animation:none; transform:scale(1.1); opacity:.9; border-width:3px; }
+  .fs { position:absolute; top:8px; right:8px; z-index:3; width:38px; height:38px; padding:0; border-radius:9px;
+        background:rgba(0,0,0,.55); border:1px solid rgba(255,255,255,.18); color:#fff; font-size:20px; line-height:1; }
+  body.full { overflow:hidden; }
+  body.full .screen { position:fixed; inset:0; z-index:10; margin:0; border:none; border-radius:0;
+                      aspect-ratio:auto; width:100vw; height:100vh; background:#000; }
+  body.full .badge { top:12px; left:12px; }
+  @keyframes tap { from { transform:scale(.4); opacity:1; } to { transform:scale(1.4); opacity:0; } }
+  .screen .none { color:var(--muted); font-size:13px; padding:0 20px; text-align:center; }
+  .badge { position:absolute; top:8px; left:8px; font-size:11px; font-weight:700; letter-spacing:.8px;
+           padding:3px 7px; border-radius:6px; background:rgba(0,0,0,.65); color:var(--soft); }
+  .badge.live { background:var(--accent); color:#1b1006; }
+  .under { display:flex; align-items:center; gap:8px; margin:0 2px 12px; }
+  .under .name { font-weight:700; }
+  .under .target { margin-left:auto; color:#f3c9a3; font-weight:600; text-align:right; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  button { font:inherit; color:var(--text); background:#1d1f23; border:1px solid var(--edge);
+           border-radius:10px; padding:12px 8px; font-weight:600; }
+  button:active { transform:scale(.98); }
+  button.on { background:rgba(208,138,78,.16); border-color:var(--accent); color:#f3c9a3; }
+  button .state { display:block; font-size:11px; font-weight:400; color:var(--muted); margin-top:2px; }
+  button.on .state { color:var(--accent); }
+  .wide { grid-column:1 / -1; }
+  .bar { display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; }
+  @media (min-width:600px) { .bar { grid-template-columns:repeat(3, 1fr); } }
+  .tile { background:var(--card); border:1px solid var(--edge); border-radius:10px; overflow:hidden; }
+  .tile.cur { border-color:var(--accent); }
+  .tile .pic { position:relative; aspect-ratio:16/9; background:#0b0c0e; display:flex; align-items:center; justify-content:center; }
+  .tile .pic img { width:100%; height:100%; object-fit:cover; display:block; }
+  .tile .pic .none { color:var(--muted); font-size:11px; padding:0 8px; text-align:center; }
+  .tile .cap { display:flex; align-items:center; gap:6px; padding:7px 9px; font-size:13px; }
+  .tile .cap .name { flex:1; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .mini { padding:7px 14px; font-size:13px; border-radius:8px; }
+  .sub { color:var(--muted); font-size:12px; margin:12px 0 6px; }
+  .keys { display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; }
+  .field { font:inherit; color:var(--text); background:#0b0c0e; border:1px solid var(--edge); border-radius:8px;
+           padding:9px 6px; text-align:center; width:100%; min-width:0; }
+  .field.bad { border-color:var(--red); color:var(--red); }
+  .wrow { display:grid; grid-template-columns:28px 1fr 1.3fr; align-items:center; gap:8px; margin-bottom:6px; }
+  .wrow input[type=checkbox] { width:22px; height:22px; accent-color:var(--accent); }
+  .wrow .field { text-align:left; }
+  .wrow.off { opacity:.45; }
+  #spamSummary { margin-top:6px; }
+  #mbclosed { display:none; }
+  #login { display:none; margin-top:40px; text-align:center; }
+  #login input { font:inherit; font-size:26px; letter-spacing:8px; text-align:center; width:200px;
+                 background:var(--card); color:var(--text); border:1px solid var(--edge); border-radius:10px; padding:10px; }
+  #login button { margin-top:14px; width:200px; background:var(--accent); color:#1b1006; border:none; }
+  #msg { color:var(--red); min-height:20px; margin-top:10px; font-size:13px; }
+  #app { display:none; }
+  #toast { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:#2a1d14; color:#f3c9a3;
+           border:1px solid var(--accent); padding:8px 14px; border-radius:10px; font-size:13px; display:none; z-index:5; }
+</style></head>
+<body>
+<header><img src="/icon.png" alt=""><h1>L2 Helper</h1><span class="small" id="lic"></span><span class="dot" id="conn"></span></header>
+
+<div id="login">
+  <div class="label">Enter the PIN shown in L2 Helper → Phone</div>
+  <input id="pin" inputmode="numeric" maxlength="6" autocomplete="one-time-code"><br>
+  <button id="loginBtn">Connect</button>
+  <div id="msg"></div>
+</div>
+
+<div id="app">
+  <div class="screen" id="screen"><span class="none">Waiting for the game screen…</span><span class="badge" id="sbadge" style="display:none"></span><button class="fs" id="fsbtn" title="Full screen">⛶</button></div>
+  <div class="under"><span class="dot cu"></span><span class="name" id="sname">—</span><span class="target" id="target"></span></div>
+
+  <div class="card">
+    <div class="grid">
+      <button data-act="spam">Spam<span class="state"></span></button>
+      <button data-act="retaliate">Retaliate<span class="state"></span></button>
+      <button data-act="ress">A. Ress<span class="state"></span></button>
+      <button data-act="party">A. Party<span class="state"></span></button>
+      <button data-act="invite_cp" class="wide">Invite CP<span class="state"></span></button>
+    </div>
+    <div class="small" id="spaminfo" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card" id="spamcard">
+    <div class="head"><div class="label" style="margin:0">Spam settings</div><button class="mini" id="spamEditBtn">Edit</button></div>
+    <div class="small" id="spamSummary"></div>
+    <div id="spamForm" style="display:none">
+      <div class="sub">Keys, pressed in this order (1 character or F1-F12, empty = skipped)</div>
+      <div class="keys" id="sKeys"></div>
+      <div class="sub">Time between keys (ms)</div>
+      <div style="display:flex; align-items:center; gap:10px">
+        <input class="field" id="sInt" inputmode="numeric" style="width:90px"><span class="small" id="sRate"></span>
+      </div>
+      <div class="sub">Other windows (while Spam is on) - each ticked character gets its own keys, in the background, minimized or in front</div>
+      <div id="sWins"></div>
+      <div class="grid" style="margin-top:12px">
+        <button id="sSave" style="background:var(--accent); color:#1b1006; border:none">Save</button>
+        <button id="sCancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="small" style="margin:-6px 2px 12px">Tap = click · hold = right button (move your finger to turn the camera)</div>
+  <div class="label">Multibar — tap a character to switch to it</div>
+  <div class="card" id="mbclosed">
+    <div class="small" style="margin-bottom:8px">Multibar is closed on the PC, so the other characters can't be shown live.</div>
+    <button data-act="multibar" class="wide" style="width:100%">Open Multibar on the PC</button>
+  </div>
+  <div class="bar" id="bar"></div>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let token = localStorage.getItem("l2h-token") || "";
+const loaded = {};  // picture key -> time on screen
+
+function toast(text) {
+  const t = $("#toast"); t.textContent = text; t.style.display = "block";
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.style.display = "none", 2200);
+}
+function showLogin(message) {
+  $("#app").style.display = "none"; $("#login").style.display = "block";
+  $("#msg").textContent = message || "";
+}
+async function api(path, body) {
+  const options = body ? {method: "POST", body: JSON.stringify(body)} : {};
+  options.headers = {"X-Token": token, "Content-Type": "application/json"};
+  const r = await fetch(path, options);
+  if (r.status === 401) { token = ""; localStorage.removeItem("l2h-token"); showLogin(); throw new Error("login"); }
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || "Error");
+  return data;
+}
+$("#loginBtn").onclick = async () => {
+  try {
+    const r = await fetch("/api/login", {method: "POST", body: JSON.stringify({pin: $("#pin").value})});
+    const data = await r.json();
+    if (!r.ok) return showLogin(data.error);
+    token = data.token; localStorage.setItem("l2h-token", token);
+    $("#login").style.display = "none"; refresh();
+  } catch (e) { showLogin("Can't reach L2 Helper."); }
+};
+$("#pin").addEventListener("keydown", e => { if (e.key === "Enter") $("#loginBtn").click(); });
+
+async function act(body, message) {
+  try { render(await api("/api/action", body)); if (message) toast(message); }
+  catch (e) { if (e.message !== "login") toast(e.message); }
+}
+document.querySelectorAll("button[data-act]").forEach(b => b.onclick = () =>
+  act({action: b.dataset.act}, b.dataset.act === "multibar" ? "Opening Multibar on the PC…" : ""));
+
+function age(s) {
+  if (s == null) return "";
+  if (s < 60) return s + " s ago";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  return Math.round(s / 3600) + " h ago";
+}
+// Swap a picture in only once the new one has loaded (no flicker).
+function setPicture(box, key, url, stamp) {
+  if (!stamp || loaded[key] === stamp) return;
+  loaded[key] = stamp;
+  const next = new Image();
+  next.onload = () => {
+    let img = box.querySelector("img");
+    if (!img) { img = document.createElement("img"); box.prepend(img); box.querySelector(".none")?.remove(); }
+    img.src = next.src;
+  };
+  next.src = `${url}?t=${encodeURIComponent(token)}&v=${stamp}`;
+}
+function render(st) {
+  lastState = st; spamSummary(st);
+  $("#app").style.display = "block"; $("#login").style.display = "none";
+  // The big screen: the game in use.
+  const cur = st.games.find(g => g.in_use) || st.games.find(g => g.front) || st.games[0];
+  $("#sname").textContent = cur ? cur.name : "No Lineage II windows open";
+  $("#target").textContent = st.target ? "⌖ " + st.target : "";
+  const badge = $("#sbadge");
+  // The big screen is a live stream (see startStream); the badge says whether
+  // the PC is sending it from the game itself or from its Multibar preview.
+  if (cur) {
+    startStream();
+    const live = cur.front || (cur.preview && cur.preview_age <= 3);
+    badge.textContent = live ? "LIVE" : (cur.shot ? age(cur.shot_age) : "");
+    badge.className = "badge" + (live ? " live" : "");
+    badge.style.display = badge.textContent ? "block" : "none";
+  } else badge.style.display = "none";
+  const words = {spam: "spamming", retaliate: "watching", ress: "accepting", party: "accepting"};
+  for (const [k, on] of Object.entries(st.toggles)) {
+    const b = document.querySelector(`button[data-act="${k}"]`);
+    b.classList.toggle("on", on);
+    b.querySelector(".state").textContent = on ? "on · " + words[k] : "off";
+  }
+  const inv = document.querySelector('button[data-act="invite_cp"]');
+  inv.classList.toggle("on", st.inviting);
+  inv.querySelector(".state").textContent = st.inviting ? "typing invites…" : "types /invite for every CP name";
+  $("#spaminfo").textContent = `Spam keys: ${st.spam_keys || "none"} · every ${st.interval_ms} ms`;
+  $("#lic").textContent = st.license_days != null ? st.license_days + " days" : "";
+
+  // Multibar: every character, live.
+  $("#mbclosed").style.display = st.multibar_open ? "none" : "block";
+  const bar = $("#bar"), ids = st.games.map(g => String(g.id));
+  [...bar.children].forEach(c => { if (!ids.includes(c.dataset.id)) c.remove(); });
+  for (const g of st.games) {
+    let el = bar.querySelector(`[data-id="${g.id}"]`);
+    if (!el) {
+      el = document.createElement("div"); el.className = "tile"; el.dataset.id = g.id;
+      el.innerHTML = '<div class="pic"><span class="none">No picture yet</span><span class="badge" style="display:none"></span></div>' +
+                     '<div class="cap"><span class="dot"></span><span class="name"></span></div>';
+      el.onclick = () => act({action: "switch", game: g.id}, "Switched to " + (el.querySelector(".name").textContent));
+      bar.appendChild(el);
+    }
+    el.classList.toggle("cur", !!g.in_use);
+    el.querySelector(".name").textContent = g.name;
+    el.querySelector(".cap .dot").className = "dot" + (g.in_use ? " cu" : "");
+    const pic = el.querySelector(".pic"), b = pic.querySelector(".badge");
+    if (g.preview && g.preview_age <= 3) {  // live from Multibar
+      setPicture(pic, "tile-" + g.id, `/api/preview/${g.id}.jpg`, g.preview);
+      b.style.display = "none";
+    } else if (g.shot) {  // Multibar closed: its last full picture
+      setPicture(pic, "tile-" + g.id, `/api/shot/${g.id}.jpg`, g.shot);
+      b.textContent = age(g.shot_age); b.className = "badge"; b.style.display = "block";
+    }
+  }
+}
+// Spam settings: the same as SpamEdit on the PC. The form is filled when it
+// opens (so the 0.7 s refresh never overwrites what you're typing) and only
+// saved when you press Save.
+let lastState = null;
+const KEY_OK = /^(?:[^\s]|[Ff](?:[1-9]|1[0-2]))$/;
+function keyListOk(text) {
+  return text.trim().split(/[\s,;]+/).filter(Boolean).every(tok =>
+    /^[Ff](?:[1-9]|1[0-2])$/.test(tok) || !/^[Ff]\d/.test(tok));
+}
+function spamSummary(st) {
+  if (!st.spam) return;
+  const keys = st.spam.keys.filter(Boolean).join(" ") || "none";
+  const others = Object.entries(st.spam.windows).filter(([, w]) => w.on).map(([n, w]) => `${n} (${w.keys})`);
+  $("#spamSummary").textContent = `Keys ${keys} · every ${st.spam.interval_ms} ms` +
+    (others.length ? ` · other windows: ${others.join(", ")}` : "");
+}
+function fillSpamForm() {
+  const st = lastState; if (!st || !st.spam) return;
+  const keys = $("#sKeys"); keys.innerHTML = "";
+  st.spam.keys.forEach(k => {
+    const input = document.createElement("input");
+    input.className = "field"; input.maxLength = 3; input.value = k;
+    input.oninput = () => input.classList.toggle("bad", !!input.value.trim() && !KEY_OK.test(input.value.trim()));
+    keys.appendChild(input);
+  });
+  const int = $("#sInt"); int.value = st.spam.interval_ms;
+  int.oninput = () => {
+    const v = parseInt(int.value, 10), ok = v >= st.spam.min_ms && v <= st.spam.max_ms;
+    int.classList.toggle("bad", !ok);
+    $("#sRate").textContent = ok ? `= ${Math.round(10000 / v) / 10} keys a second` : `${st.spam.min_ms}-${st.spam.max_ms} ms`;
+  };
+  int.oninput();
+  const wins = $("#sWins"); wins.innerHTML = "";
+  if (!st.games.length) wins.innerHTML = '<div class="small">No Lineage II windows open.</div>';
+  st.games.forEach(g => {
+    const saved = st.spam.windows[g.name] || {on: false, keys: "1234567890"};
+    const row = document.createElement("div");
+    row.className = "wrow" + (g.named ? "" : " off");
+    row.innerHTML = '<input type="checkbox"><span></span><input class="field">';
+    const [check, label, input] = row.children;
+    label.textContent = g.named ? g.name : g.name + " (name not read yet)";
+    check.checked = !!saved.on; input.value = saved.keys;
+    check.disabled = input.disabled = !g.named;
+    row.dataset.name = g.named ? g.name : "";
+    input.oninput = () => input.classList.toggle("bad", !keyListOk(input.value));
+    wins.appendChild(row);
+  });
+}
+function openSpamForm(open) {
+  if (open) fillSpamForm();
+  $("#spamForm").style.display = open ? "block" : "none";
+  $("#spamEditBtn").style.display = open ? "none" : "";
+}
+$("#spamEditBtn").onclick = () => openSpamForm(true);
+$("#sCancel").onclick = () => openSpamForm(false);
+$("#sSave").onclick = async () => {
+  if (document.querySelector("#spamForm .field.bad")) return toast("Fix the red fields first");
+  const windows = {};
+  document.querySelectorAll("#sWins .wrow").forEach(row => {
+    if (!row.dataset.name) return;
+    windows[row.dataset.name] = {on: row.children[0].checked, keys: row.children[2].value.trim()};
+  });
+  const body = {action: "spam_settings",
+                keys: [...document.querySelectorAll("#sKeys .field")].map(i => i.value.trim()),
+                interval_ms: parseInt($("#sInt").value, 10), windows: windows};
+  try { render(await api("/api/action", body)); openSpamForm(false); toast("Spam settings saved"); }
+  catch (e) { if (e.message !== "login") toast(e.message); }
+};
+// The game screen: an MJPEG stream - the PC keeps sending frames over one
+// connection and the <img> shows each as it arrives.
+function startStream() {
+  const box = $("#screen");
+  if (box.querySelector("img.stream") || document.hidden || !token) return;
+  const img = document.createElement("img");
+  img.className = "stream";
+  img.onerror = () => { img.remove(); setTimeout(startStream, 1500); };
+  img.onload = () => box.querySelector(".none")?.remove();
+  img.src = `/api/stream.mjpg?t=${encodeURIComponent(token)}&r=${Date.now()}`;
+  box.prepend(img);
+}
+// The game screen on the phone works like the PC's mouse:
+//  - tap: left click on that spot;
+//  - press and hold (HOLD_MS): the right button goes down there and stays
+//    down; moving the finger then moves the mouse (turns the camera);
+//    lifting the finger lets go. Hold without moving = a right click.
+(function () {
+  const HOLD_MS = 350, SLOP = 12;
+  const box = $("#screen");
+  let down = null, holding = false, holdTimer = 0, pending = [], move = {dx: 0, dy: 0}, flushTimer = 0, ring = null;
+
+  // Where the picture really is inside the box (it's letterboxed to fit).
+  function picture() {
+    const img = box.querySelector("img.stream");
+    if (!img || !img.naturalWidth) return null;
+    const r = img.getBoundingClientRect();
+    const scale = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+    const w = img.naturalWidth * scale, h = img.naturalHeight * scale;
+    return {left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, w: w, h: h};
+  }
+  function showRing(x, y, cls, keep) {
+    const b = box.getBoundingClientRect(), el = document.createElement("div");
+    el.className = "tap " + cls;
+    el.style.left = (x - b.left) + "px"; el.style.top = (y - b.top) + "px";
+    box.appendChild(el);
+    if (!keep) setTimeout(() => el.remove(), 500);
+    return el;
+  }
+  function send(body) {
+    const p = api("/api/action", Object.assign({action: "pointer"}, body))
+      .catch(err => { if (err.message !== "login") toast(err.message); });
+    pending.push(p);
+    p.finally(() => { pending = pending.filter(q => q !== p); });
+    return p;
+  }
+  // Finger moves are added up and sent about 30 times a second.
+  function flush() {
+    flushTimer = 0;
+    if (!holding || (!move.dx && !move.dy)) return;
+    send({kind: "move", dx: move.dx, dy: move.dy});
+    move = {dx: 0, dy: 0};
+  }
+  function startHold() {
+    holdTimer = 0;
+    const pic = picture();
+    if (!down || !pic) return;
+    const x = (down.x - pic.left) / pic.w, y = (down.y - pic.top) / pic.h;
+    if (x < 0 || x > 1 || y < 0 || y > 1) return;
+    holding = true; down.pic = pic; down.lastX = down.x; down.lastY = down.y;
+    if (navigator.vibrate) navigator.vibrate(15);
+    ring = showRing(down.x, down.y, "right hold", true);
+    down.sent = send({kind: "rdown", x: x, y: y});
+  }
+  function finish(e) {
+    clearTimeout(holdTimer); holdTimer = 0;
+    if (holding) {
+      holding = false;
+      clearTimeout(flushTimer); flushTimer = 0;
+      const last = move; move = {dx: 0, dy: 0};
+      const sent = down.sent;
+      // The right button goes up only after the press and every move arrived.
+      sent.then(() => {
+        if (last.dx || last.dy) send({kind: "move", dx: last.dx, dy: last.dy});
+        return Promise.all(pending.slice());
+      }).then(() => send({kind: "rup"}));
+      if (ring) { ring.remove(); ring = null; }
+    } else if (down && e && !down.moved) {
+      const pic = picture();
+      if (!pic) { down = null; return toast("No game picture yet"); }
+      const x = (e.clientX - pic.left) / pic.w, y = (e.clientY - pic.top) / pic.h;
+      if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
+        showRing(e.clientX, e.clientY, "", false);
+        api("/api/action", {action: "click", x: x, y: y})
+          .catch(err => { if (err.message !== "login") toast(err.message); });
+      }
+    }
+    down = null;
+  }
+
+  box.addEventListener("contextmenu", e => e.preventDefault());
+  box.addEventListener("pointerdown", e => {
+    if (e.target.closest(".fs")) return;
+    down = {x: e.clientX, y: e.clientY, moved: false};
+    try { box.setPointerCapture(e.pointerId); } catch (err) {}
+    holdTimer = setTimeout(startHold, HOLD_MS);
+  });
+  box.addEventListener("pointermove", e => {
+    if (!down) return;
+    if (holding) {
+      e.preventDefault();
+      move.dx += (e.clientX - down.lastX) / down.pic.w;
+      move.dy += (e.clientY - down.lastY) / down.pic.h;
+      down.lastX = e.clientX; down.lastY = e.clientY;
+      if (ring) { const b = box.getBoundingClientRect(); ring.style.left = (e.clientX - b.left) + "px"; ring.style.top = (e.clientY - b.top) + "px"; }
+      if (!flushTimer) flushTimer = setTimeout(flush, 33);
+    } else if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > SLOP) {
+      down.moved = true;  // a swipe before the hold started: not a click
+      clearTimeout(holdTimer); holdTimer = 0;
+    }
+  });
+  box.addEventListener("pointerup", e => finish(e));
+  box.addEventListener("pointercancel", () => finish(null));
+})();
+// Full screen: the game screen fills the phone, turned to landscape. In the
+// Android app the app does it (window.L2App); in a browser, Chrome does.
+function setFull(on) {
+  document.body.classList.toggle("full", on);
+  $("#fsbtn").textContent = on ? "✕" : "⛶";
+  if (window.L2App) { L2App.setFullscreen(on); return; }
+  try {
+    if (on && !document.fullscreenElement) {
+      document.documentElement.requestFullscreen().then(() => screen.orientation?.lock?.("landscape")).catch(() => {});
+    } else if (!on && document.fullscreenElement) {
+      screen.orientation?.unlock?.(); document.exitFullscreen().catch(() => {});
+    }
+  } catch (e) {}
+}
+function exitFullscreen() { if (document.body.classList.contains("full")) { setFull(false); return true; } return false; }
+$("#fsbtn").addEventListener("click", e => { e.stopPropagation(); setFull(!document.body.classList.contains("full")); });
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement && !window.L2App) {
+  document.body.classList.remove("full"); $("#fsbtn").textContent = "⛶"; } });
+function stopStream() {
+  const img = $("#screen img.stream");
+  if (img) { img.onerror = null; img.src = ""; img.remove(); }
+}
+async function refresh() {
+  clearTimeout(refresh.timer);
+  if (!token) { showLogin(); return; }
+  try { render(await api("/api/state")); $("#conn").className = "dot on"; }
+  catch (e) { $("#conn").className = "dot off"; if (e.message === "login") return; }
+  refresh.timer = setTimeout(refresh, 700);
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopStream(); else refresh(); });
+refresh();
+</script>
+</body></html>
+"""
+
+
+def main():
+    if MINIMIZE_CONSOLE:
+        minimize_console()
+    try:
+        sys.stdout = Tee(sys.stdout, LOG_PATH)
+        sys.stderr = Tee(sys.stderr, LOG_PATH)
+    except OSError as e:
+        print(f"Could not open the log file {LOG_PATH}: {e}")
+    print(f"--- started (log: {LOG_PATH}) ---")
+    if not ensure_license():
+        print("LICENSE: no valid license - quitting.")
+        return 0
+    load_character_names()
+    workers = [
+        start_background(clicker_loop, "clicker"),
+        start_background(screenshot_loop, "screenshots"),
+        start_background(target_ocr_loop, "target-ocr"),
+        start_background(spam_loop, "spam"),
+        start_background(autowalk_loop, "autowalk"),
+        start_background(roam_loop, "auto-roam"),
+        start_background(retaliate_loop, "retaliate"),
+        start_background(ress_loop, "auto-ress"),
+        start_background(phone_loop, "phone"),
+    ]
+
+    def stop_workers():
+        for _, stop in workers:
+            stop.set()
+
+    try:
+        # The overlay runs on the main thread until Quit or Ctrl+C. Other
+        # work belongs in another start_background() function. The latest
+        # target name is current_target.get() (None if no target).
+        Overlay(on_quit=stop_workers).run()
+    except KeyboardInterrupt:
+        print("\nQuit by Ctrl+C.")
+    finally:
+        for _, stop in workers:
+            stop.set()
+        for thread, _ in workers:
+            thread.join(timeout=3)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

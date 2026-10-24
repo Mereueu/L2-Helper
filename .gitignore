@@ -1,0 +1,14 @@
+# Allow-list: only the files below are part of the repository. Everything else
+# in this folder stays on this PC - the license secret and key generator,
+# license.key, phone PIN/tokens (phone.json), CP names, character names,
+# spam/overlay settings, logs, screenshots, recordings, built .exe files,
+# cloudflared.exe, the Android app and other projects.
+/*
+!/.gitignore
+!/README.md
+!/random_clicker.py
+!/build_exe.ps1
+!/l2helper.ico
+!/tools/
+/tools/*
+!/tools/*.py
