@@ -1,6 +1,6 @@
 """Record what one Lineage II character does, to learn a path from it.
 
-    py -3.14 l2_recorder.py <character name> [max minutes]
+    py -3.14 l2_recorder.py <character name> [max minutes] [--frames-only]
 
 Saves to Capture\\recordings\\<name>_<date-time>\\:
   frames\\NNNNN.jpg   the game screen (960 wide), FRAME_SECONDS apart
@@ -109,8 +109,11 @@ def find_game(name):
 
 
 def main():
-    name = sys.argv[1] if len(sys.argv) > 1 else "Thyme"
-    minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 30
+    # --frames-only: only pictures of the route - no keys, clicks or mouse.
+    frames_only = "--frames-only" in sys.argv
+    args = [a for a in sys.argv[1:] if a != "--frames-only"]
+    name = args[0] if args else "Thyme"
+    minutes = float(args[1]) if len(args) > 1 else 30
     game = find_game(name)
     if not game:
         print(f"No open game window is known as {name}.")
@@ -203,7 +206,8 @@ def main():
         user32.UnhookWindowsHookEx(k)
         user32.UnhookWindowsHookEx(m)
 
-    threading.Thread(target=hooks, daemon=True).start()
+    if not frames_only:
+        threading.Thread(target=hooks, daemon=True).start()
 
     # Pictures of the game screen while it's in front (Windows
     # can't picture a game in the background).

@@ -1684,6 +1684,109 @@ def auto_roam():
               "of this spot. Press AUTO-ROAM again to stop.")
 
 
+geowalk_on = threading.Event()  # set while AUTO WALK or PATROL is turned on
+geowalk_window = LatestValue()  # the game AUTO WALK walks in
+geowalk_mode = LatestValue()  # "explore" (AUTO WALK) or "patrol" (PATROL)
+geowalk_mode.set("explore")
+GEOWALK_FOLDER = os.path.join(CAPTURE_DIR, "geonav")
+WALK_SPOTS_PATH = os.path.join(SCRIPT_DIR, "walk_spots.json")
+WALK_SPOT_SLOTS = 4
+
+
+def load_walk_spots():
+    """The saved spots PATROL walks between: WALK_SPOT_SLOTS entries, each
+    {"x", "y", "z", "name"} or None."""
+    try:
+        with open(WALK_SPOTS_PATH, encoding="utf-8") as f:
+            spots = json.load(f)
+    except (OSError, ValueError):
+        spots = []
+    spots = [s if isinstance(s, dict) and "x" in s and "y" in s else None for s in spots]
+    return (spots + [None] * WALK_SPOT_SLOTS)[:WALK_SPOT_SLOTS]
+
+
+walk_spots = LatestValue()
+walk_spots.set(load_walk_spots())
+
+
+def save_walk_spots(spots):
+    walk_spots.set(list(spots))
+    with open(WALK_SPOTS_PATH, "w", encoding="utf-8") as f:
+        json.dump(spots, f, indent=1)
+
+
+def _start_geowalk(mode, text):
+    roam_on.clear()
+    autowalk_on.clear()  # they all walk with the same keys
+    clicker_state.pause()
+    geowalk_window.set(game_hwnd())
+    geowalk_mode.set(mode)
+    geowalk_on.set()
+    print(text)
+
+
+def auto_walk():
+    """AUTO WALK overlay button: explore here by the geodata (tools\\l2_geonav),
+    pausing while the game's Auto Hunt fights (a target is selected)."""
+    if geowalk_on.is_set():
+        geowalk_on.clear()
+        print("AUTO WALK: off.")
+    else:
+        _start_geowalk("explore", "AUTO WALK: on - reading /loc, loading the map, exploring. It waits "
+                                  "while Auto Hunt fights. Press AUTO WALK again to stop.")
+
+
+def patrol():
+    """PATROL overlay button: walk between the saved spots (SPOTS window),
+    round and round, pausing while Auto Hunt fights."""
+    if geowalk_on.is_set():
+        geowalk_on.clear()
+        print("PATROL: off.")
+        return
+    spots = [s for s in walk_spots.get() if s]
+    if len(spots) < 2:
+        print("PATROL: save at least 2 spots first (SPOTS window, 'Save here').")
+        return
+    _start_geowalk("patrol", f"PATROL: on - walking between {len(spots)} saved spots, round and "
+                             "round. It waits while Auto Hunt fights. Press PATROL again to stop.")
+
+
+def geowalk_loop(stop_event):
+    """Runs AUTO WALK's walker (tools\\l2_geonav.GeoWalker) while it's on."""
+    while not stop_event.is_set():
+        if not geowalk_on.wait(0.5):
+            continue
+        game = geowalk_window.get()
+        try:
+            l2_geonav = _import_geonav()  # the latest walker, without restarting
+        except ImportError as e:
+            print(f"AUTO WALK: can't start - {e} (needs numpy, opencv-python and Pillow).")
+            geowalk_on.clear()
+            continue
+        quit_walk = threading.Event()
+
+        def watch():  # the button (or quitting) ends the walk
+            while geowalk_on.is_set() and not stop_event.is_set():
+                time.sleep(0.2)
+            quit_walk.set()
+
+        threading.Thread(target=watch, daemon=True).start()
+        os.makedirs(GEOWALK_FOLDER, exist_ok=True)
+        patrolling = geowalk_mode.get() == "patrol"
+        label = "PATROL" if patrolling else "AUTO WALK"
+        walker = l2_geonav.GeoWalker(
+            game, quit_walk,
+            # Auto Hunt fighting (a target), or the helper using the keyboard.
+            busy=lambda: bool(current_target.get()) or overlay_input_open()
+            or scan_running.is_set(),
+            note=lambda text, label=label: print(f"{label}: {text}"),
+            folder=GEOWALK_FOLDER, typing_lock=_typing_lock,
+            stops=[(s["x"], s["y"]) for s in walk_spots.get() if s] if patrolling else None,
+            loop=patrolling)
+        walker.run()
+        geowalk_on.clear()
+
+
 def _roam_can_move():
     """AUTO-ROAM moves only while it's on, you have no target, the game is in
     front, and nothing else (typing, invites, a scan) is using the keyboard."""
@@ -2427,6 +2530,129 @@ class NamesEditor:
         names_editor_open.clear()
         if self._resume_clicker:
             clicker_state.toggle()
+        self.window.destroy()
+        self._on_close()
+
+
+def _import_geonav():
+    """tools\\l2_geonav (geodata walking), freshly loaded."""
+    sys.path.insert(0, os.path.join(SCRIPT_DIR, "tools"))
+    # The tools import this program as random_clicker: let them find the
+    # running one instead of loading a second copy.
+    sys.modules.setdefault("random_clicker", sys.modules[__name__])
+    import importlib
+    import l2_geonav
+    return importlib.reload(l2_geonav)
+
+
+class SpotsWindow:
+    """SPOTS window: up to WALK_SPOT_SLOTS places PATROL walks between, in
+    order, round and round. 'Save here' reads /loc in the game and keeps that
+    spot (named after the place the game gives, e.g. "Elven Village")."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        self._saving = None  # the slot being saved right now
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Spots")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("spots", OVERLAY_SCALE))
+        self._build()
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        self._refresh()
+
+    def _build(self):
+        o, top = self._o, self.window
+        o._header(top, "Spots", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        tk.Label(body, text="Patrol walks 1 → 2 → 3 → 4 → 1 ...", bg=o.BG, fg=o.LABEL,
+                 font=o._font(9)).pack(anchor="w")
+        panel = tk.Frame(body, bg=o.FIELD, padx=o._px(8), pady=o._px(6),
+                         highlightthickness=1, highlightbackground=o.FIELD_BORDER)
+        panel.pack(fill="x", pady=(o._px(2), 0))
+        panel.columnconfigure(1, weight=1)
+        self._labels = []
+        for i in range(WALK_SPOT_SLOTS):
+            tk.Label(panel, text=str(i + 1), bg=o.FIELD, fg=o.GOLD, font=o._font(10)).grid(
+                row=i, column=0, sticky="w", padx=(0, o._px(8)))
+            label = tk.Label(panel, text="", bg=o.FIELD, fg=o.TEXT, font=o._font(9),
+                             anchor="w", width=26)
+            label.grid(row=i, column=1, sticky="w")
+            o._button(panel, "Save here", lambda n=i: self._save(n)).grid(
+                row=i, column=2, padx=(o._px(6), o._px(4)), pady=o._px(2))
+            o._button(panel, "Clear", lambda n=i: self._clear(n)).grid(row=i, column=3, pady=o._px(2))
+            self._labels.append(label)
+        tk.Label(body, text="Stand where you want a spot and press 'Save here' (it types /loc "
+                            "in the game). The way between spots is planned on the geodata.",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
+                 justify="left").pack(anchor="w", pady=(o._px(4), 0))
+        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
+        o._button(buttons, "Done", self.close).pack(fill="x")
+
+    def _refresh(self):
+        if not self.window.winfo_exists():
+            return
+        o = self._o
+        for i, (label, spot) in enumerate(zip(self._labels, walk_spots.get())):
+            if self._saving == i:
+                label.configure(text="reading /loc...", fg=o.GOLD)
+            elif spot:
+                name = spot.get("name") or f"Spot {i + 1}"
+                label.configure(text=f"{name}  ({spot['x']:,}, {spot['y']:,})", fg=o.TEXT)
+            else:
+                label.configure(text="—", fg=o.DIM)
+        self.window.after(400, self._refresh)
+
+    def _save(self, i):
+        if self._saving is not None:
+            return
+        game = game_hwnd()
+        if game not in game_windows():
+            print("SPOTS: click into the game first, then 'Save here'.")
+            return
+        self._saving = i
+
+        def work():
+            try:
+                loc = _import_geonav().read_location_now(game, typing_lock=_typing_lock)
+                if loc is None:
+                    print("SPOTS: couldn't read /loc - is the system-message window showing?")
+                    return
+                x, y, z, name = loc
+                spots = list(walk_spots.get())
+                spots[i] = {"x": x, "y": y, "z": z, "name": name or f"Spot {i + 1}"}
+                save_walk_spots(spots)
+                print(f"SPOTS: spot {i + 1} = {spots[i]['name']} ({x}, {y}, {z}).")
+            except Exception as e:
+                print(f"SPOTS: saving failed - {e}")
+            finally:
+                self._saving = None
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _clear(self, i):
+        spots = list(walk_spots.get())
+        spots[i] = None
+        save_walk_spots(spots)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
         self.window.destroy()
         self._on_close()
 
@@ -4396,6 +4622,14 @@ class Overlay:
         self._ress_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._party_button = self._button(fight, "A. Party", auto_party)
         self._party_button.pack(side="left", fill="x", expand=True)
+        walk = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
+        walk.pack(fill="x", pady=(0, self._px(8)))
+        fight.pack_configure(pady=(0, gap))
+        self._geowalk_button = self._button(walk, "Auto Walk", auto_walk)
+        self._geowalk_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._patrol_button = self._button(walk, "Patrol", patrol)
+        self._patrol_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._button(walk, "Spots", self.open_spots).pack(side="left", fill="x", expand=True)
         self._roam_button = self._button(extras, "Auto-roam", auto_roam)
         if SHOW_AUTO_ROAM:
             self._roam_button.pack(side="left", fill="x", expand=True, padx=(gap, 0))
@@ -4490,6 +4724,16 @@ class Overlay:
     def _spam_editor_closed(self):
         self._spam_editor = None
 
+    def open_spots(self):
+        """SPOTS button: the saved spots PATROL walks between."""
+        if getattr(self, "_spots_window", None):
+            self._spots_window.lift()
+        else:
+            self._spots_window = SpotsWindow(self, on_close=self._spots_closed)
+
+    def _spots_closed(self):
+        self._spots_window = None
+
     def toggle_instances(self):
         """MULTIBAR button: open or close the game previews sidebar."""
         if self._instances:
@@ -4550,6 +4794,13 @@ class Overlay:
                 button.configure(text=f"■  Stop {label.lower()}", fg=self.RED)
             else:
                 button.configure(text=label, fg=self.TEXT)
+        # AUTO WALK and PATROL share one walker: show which one is on.
+        for button, mode, label in ((self._geowalk_button, "explore", "Auto Walk"),
+                                    (self._patrol_button, "patrol", "Patrol")):
+            if geowalk_on.is_set() and geowalk_mode.get() == mode:
+                button.configure(text=f"■  Stop {label.lower()}", fg=self.RED)
+            else:
+                button.configure(text=label, fg=self.TEXT)
         self._instances_button.configure(fg=self.GOLD if self._instances else self.TEXT)
         self._toggle_button.configure(
             text="❚❚  Pause" if active else "▶  Start")
@@ -4558,7 +4809,8 @@ class Overlay:
         rects = [(root.winfo_rootx(), root.winfo_rooty(),
                   root.winfo_width(), root.winfo_height())]
         for window in (self._names_editor, self._scan_window, self._instances,
-                       self._spam_editor, self._phone_window):
+                       self._spam_editor, self._phone_window,
+                       getattr(self, "_spots_window", None)):
             if window:
                 rects.append(window.rect())
         overlay_rects.set(rects)
@@ -6719,6 +6971,7 @@ def main():
         start_background(spam_loop, "spam"),
         start_background(autowalk_loop, "autowalk"),
         start_background(roam_loop, "auto-roam"),
+        start_background(geowalk_loop, "auto-walk"),
         start_background(retaliate_loop, "retaliate"),
         start_background(ress_loop, "auto-ress"),
         start_background(phone_loop, "phone"),
