@@ -129,8 +129,6 @@ def read_loc_lines(game, engine):
     # The place name: "(Near the Town of Dion)" - often split over lines/columns.
     text = " ".join(lines)
     names = re.findall(r"Near\s+(?:the\s+)?([A-Z][^()]{1,40}?)\)", text)
-    if not names:
-        names = [n.strip() for n in re.findall(r"(?:^|\s)([A-Z][A-Za-z' ]{2,40})\)", text)]
     name = names[-1].split(":")[-1].strip() if names else None  # not "Current location: ..."
     return coords, name or None
 
@@ -498,6 +496,7 @@ class GeoWalker:
                     pass
             return wps
 
+        instant, arrived_t = 0, -10.0  # spots reached one right after another (no walking)
         route = []  # waypoints still ahead to the current stop (the last is the stop)
         if self.stops:
             route = route_to(self.stops[0])
@@ -573,6 +572,15 @@ class GeoWalker:
                         continue
                 if self.stops:
                     self.note(f"reached spot {stop_i + 1} of {len(self.stops)}")
+                    # Spots right next to each other count as reached at once:
+                    # a whole round of those without walking - nothing to patrol.
+                    instant = instant + 1 if math.dist(pos, self.stops[stop_i]) < ARRIVED and                         time.monotonic() - arrived_t < 1.0 else 0
+                    arrived_t = time.monotonic()
+                    if instant >= len(self.stops):
+                        self.release_all()
+                        self.note(f"the spots are all within {ARRIVED} units of each other - save them"
+                                  " further apart (stopping)")
+                        return
                     if not self._next_stop_possible(stop_i):
                         self.release_all()
                         self.note("reached the last spot")
