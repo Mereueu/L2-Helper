@@ -263,13 +263,26 @@ class Experience:
             image.save(os.path.join(self.folder, name), quality=80)
             self.index.append({"file": name, "t": round(float(route_t), 2), "points": int(points)})
 
-    def finish(self, succeeded):
-        json.dump(self.index, open(os.path.join(self.folder, "index.json"), "w"))
-        if not succeeded:  # keep it out of what future runs learn from
-            failed = os.path.join(self.recording, "failed_runs")
+    def finish(self, succeeded, good_until=None):
+        """Keep what was learned. A failed run still teaches what it saw
+        before route time good_until (when it first lost the route - tracked
+        reliably until then); the rest is kept apart in failed_runs\\."""
+        if succeeded or good_until is None:
+            good, bad = (self.index, []) if succeeded else ([], self.index)
+        else:
+            good = [x for x in self.index if x["t"] <= good_until - 2.0]
+            bad = [x for x in self.index if x["t"] > good_until - 2.0]
+        if bad:
+            failed = os.path.join(self.recording, "failed_runs", self.run)
             os.makedirs(failed, exist_ok=True)
-            os.replace(self.folder, os.path.join(failed, self.run))
-        return len(self.index)
+            for x in bad:
+                os.replace(os.path.join(self.folder, x["file"]), os.path.join(failed, x["file"]))
+            json.dump(bad, open(os.path.join(failed, "index.json"), "w"))
+        if good:
+            json.dump(good, open(os.path.join(self.folder, "index.json"), "w"))
+        else:
+            os.rmdir(self.folder)  # nothing learned: no empty experience
+        return len(good)
 
 
 class Route:
