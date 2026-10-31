@@ -11,6 +11,7 @@ World X grows to the east, world Y to the south (as /loc shows them).
 """
 import heapq
 import os
+import sys
 
 import numpy as np
 
@@ -23,7 +24,9 @@ TILE_X_OFFSET, TILE_Y_OFFSET = 20, 18  # world (0, 0) is in region 20_18
 EAST, WEST, SOUTH, NORTH = 1, 2, 4, 8
 MAX_STEP = 48  # z change between neighbouring cells you can still walk (world units)
 
-GEO_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "geodata")
+# The geodata\ folder next to the program (the .exe when packed, else next to tools\).
+GEO_DIR = os.path.join(os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False)
+                       else os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "geodata")
 
 
 def region_of(x, y):

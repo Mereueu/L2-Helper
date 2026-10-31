@@ -2542,6 +2542,8 @@ def _import_geonav():
     sys.modules.setdefault("random_clicker", sys.modules[__name__])
     import importlib
     import l2_geonav
+    if getattr(sys, "frozen", False):
+        return l2_geonav  # packed in the .exe: it can't change while running
     return importlib.reload(l2_geonav)
 
 
