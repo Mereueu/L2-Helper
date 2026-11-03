@@ -25,13 +25,33 @@ CLIMB_COST = 3  # extra cost per unit of climb per unit of distance (any slope)
 STEEP_COST = 20  # and much more for slopes steeper than ~22 degrees
 WAYPOINT_EVERY = 1500  # world units between waypoints
 MARGIN_REGIONS = 1  # extra regions round start and goal the route may use
+BRIDGE_MAX = 2000  # world units: a gap between the start's and the goal's areas the walker can cross
 
 
 def block_grid(rx, ry, folder=G.GEO_DIR):
     """(passable 256x256, ground height 256x256) of one region's blocks, or
-    None if there's no geodata for it."""
-    if not os.path.exists(os.path.join(folder, f"{rx}_{ry}.l2j")):
+    None if there's no geodata for it. Worked out once (~2 s a region) and
+    kept in geodata_blocks\\ next to the geodata folder (milliseconds after)."""
+    src = os.path.join(folder, f"{rx}_{ry}.l2j")
+    if not os.path.exists(src):
         return None
+    cache = os.path.join(os.path.dirname(os.path.abspath(folder)), "geodata_blocks", f"{rx}_{ry}.npz")
+    try:
+        if os.path.getmtime(cache) >= os.path.getmtime(src):
+            with np.load(cache) as kept:
+                return kept["passable"], kept["ground"]
+    except (OSError, ValueError, KeyError):
+        pass
+    grid = _block_grid(rx, ry, folder)
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        np.savez_compressed(cache, passable=grid[0], ground=grid[1])
+    except OSError:
+        pass
+    return grid
+
+
+def _block_grid(rx, ry, folder):
     reg = G.Region(rx, ry, folder)
     n = G.REGION_BLOCKS
     nswe = reg.nswe.reshape(n, 8, n, 8).transpose(0, 2, 1, 3).reshape(n, n, 64)
@@ -87,74 +107,121 @@ def route(start, goal, folder=G.GEO_DIR, progress=None):
     s, g = nearest_passable(to_block(start)), nearest_passable(to_block(goal))
     if s is None or g is None:
         return None
-    # Towns behind walls: their gates are narrower than a block, so the goal
-    # may be cut off at this coarse level. Then aim at the reachable block
-    # nearest to it (outside the gate); the walker plans the last stretch finely.
+    import cv2
     from collections import deque
-    seen = np.zeros((w, h), bool)
-    seen[s] = True
-    queue = deque([s])
-    while queue:
-        c = queue.popleft()
-        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            x, y = c[0] + dx, c[1] + dy
-            if 0 <= x < w and 0 <= y < h and passable[x, y] and not seen[x, y] \
-                    and abs(ground[x, y] - ground[c]) <= MAX_BLOCK_STEP:
-                seen[x, y] = True
-                queue.append((x, y))
+
+    def reach(src):
+        """The blocks reachable from src at this coarse level."""
+        seen = np.zeros((w, h), bool)
+        seen[src] = True
+        queue = deque([src])
+        while queue:
+            c = queue.popleft()
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                x, y = c[0] + dx, c[1] + dy
+                if 0 <= x < w and 0 <= y < h and passable[x, y] and not seen[x, y] \
+                        and abs(ground[x, y] - ground[c]) <= MAX_BLOCK_STEP:
+                    seen[x, y] = True
+                    queue.append((x, y))
+        return seen
+
+    # Keep away from block edges of the passable area (cliffs, walls, water edges).
+    dist = cv2.distanceTransform(passable.astype(np.uint8), cv2.DIST_L2, 3)
+    penalty = np.where(dist < 3, (3 - dist) * 1.5, 0.0)
+
+    def astar(s, g):
+        moves = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+                 (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
+        best = {s: 0.0}
+        came = {}
+        heap = [(0.0, 0.0, s)]
+        while heap:
+            _, cost, c = heapq.heappop(heap)
+            if c == g:
+                break
+            if cost > best.get(c, 1e18):
+                continue
+            for dx, dy, step in moves:
+                nx, ny = c[0] + dx, c[1] + dy
+                if not (0 <= nx < w and 0 <= ny < h) or not passable[nx, ny]:
+                    continue
+                if abs(ground[nx, ny] - ground[c]) > MAX_BLOCK_STEP * step:
+                    continue
+                if dx and dy and not (passable[c[0] + dx, c[1]] and passable[c[0], c[1] + dy]):
+                    continue
+                # Climbing or descending costs extra: valleys and level ground first.
+                climb = abs(float(ground[nx, ny]) - float(ground[c])) / BLOCK
+                nc = cost + step + penalty[nx, ny] + CLIMB_COST * climb + STEEP_COST * max(0.0, climb - 0.4) ** 2
+                if nc < best.get((nx, ny), 1e18):
+                    best[(nx, ny)] = nc
+                    came[(nx, ny)] = c
+                    heapq.heappush(heap, (nc + math.hypot(nx - g[0], ny - g[1]), nc, (nx, ny)))
+        if g not in came and g != s:
+            return None
+        blocks, c = [g], g
+        while c != s:
+            c = came[c]
+            blocks.append(c)
+        return blocks[::-1]
+
+    def world(blocks):
+        return [(x0w + (bx + 0.5) * BLOCK, y0w + (by + 0.5) * BLOCK, float(ground[bx, by]))
+                for bx, by in blocks]
+
+    # Towns on raised ground or behind walls: their stairs and gates are
+    # narrower or steeper than a block, so at this coarse level the start's
+    # area and the goal's can be cut apart. Then: the route to where our area
+    # comes closest to the goal's, and from the goal's side of that gap on -
+    # the walker plans across the gap finely (it finds the stairs).
+    seen = reach(s)
     if not seen[g]:
+        theirs = reach(g)
+        to_ours = cv2.distanceTransform((~seen).astype(np.uint8), cv2.DIST_L2, 5)
+        # Of the crossable gaps, the one that makes the whole trip shortest
+        # (start to the gap, across, on to the goal - as the crow flies).
+        xx, yy = np.mgrid[0:w, 0:h]
+        trip = to_ours + np.hypot(xx - s[0], yy - s[1]) + np.hypot(xx - g[0], yy - g[1])
+        trip[~theirs | (to_ours * BLOCK > BRIDGE_MAX)] = np.inf
+        if not np.isfinite(trip).any():
+            trip = np.where(theirs, to_ours, np.inf)
+        pb = np.unravel_index(int(np.argmin(trip)), trip.shape)
+        gap = float(to_ours[pb]) * BLOCK
+        r = int(math.ceil(to_ours[pb])) + 2
+        near = [(math.hypot(dx, dy), (pb[0] + dx, pb[1] + dy)) for dx in range(-r, r + 1) for dy in range(-r, r + 1)
+                if 0 <= pb[0] + dx < w and 0 <= pb[1] + dy < h and seen[pb[0] + dx, pb[1] + dy]]
+        if near and gap <= BRIDGE_MAX:
+            pa = min(near)[1]
+            first, second = astar(s, pa), astar((int(pb[0]), int(pb[1])), g)
+            if first and second:
+                if progress:
+                    progress(f"the goal's area joins ours only through a gap of {gap:.0f} units"
+                             " (stairs or a gate) - the walker finds the way across it")
+                return world(first) + world(second)
+        # No gap to cross: aim at the reachable block nearest the goal;
+        # the walker plans the last stretch finely.
         xs, ys = np.nonzero(seen)
         i = int(np.argmin((xs - g[0]) ** 2 + (ys - g[1]) ** 2))
         if progress:
             progress(f"the goal is cut off at block level - heading for the nearest reachable"
                      f" spot, {math.hypot(xs[i] - g[0], ys[i] - g[1]) * BLOCK:.0f} units from it")
         g = (int(xs[i]), int(ys[i]))
-    # Keep away from block edges of the passable area (cliffs, walls, water edges).
-    import cv2
-    dist = cv2.distanceTransform(passable.astype(np.uint8), cv2.DIST_L2, 3)
-    penalty = np.where(dist < 3, (3 - dist) * 1.5, 0.0)
-    moves = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
-             (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]
-    best = {s: 0.0}
-    came = {}
-    heap = [(0.0, 0.0, s)]
-    while heap:
-        _, cost, c = heapq.heappop(heap)
-        if c == g:
-            break
-        if cost > best.get(c, 1e18):
-            continue
-        for dx, dy, step in moves:
-            nx, ny = c[0] + dx, c[1] + dy
-            if not (0 <= nx < w and 0 <= ny < h) or not passable[nx, ny]:
-                continue
-            if abs(ground[nx, ny] - ground[c]) > MAX_BLOCK_STEP * step:
-                continue
-            if dx and dy and not (passable[c[0] + dx, c[1]] and passable[c[0], c[1] + dy]):
-                continue
-            # Climbing or descending costs extra: valleys and level ground first.
-            climb = abs(float(ground[nx, ny]) - float(ground[c])) / BLOCK
-            nc = cost + step + penalty[nx, ny] + CLIMB_COST * climb + STEEP_COST * max(0.0, climb - 0.4) ** 2
-            if nc < best.get((nx, ny), 1e18):
-                best[(nx, ny)] = nc
-                came[(nx, ny)] = c
-                heapq.heappush(heap, (nc + math.hypot(nx - g[0], ny - g[1]), nc, (nx, ny)))
-    if g not in came and g != s:
-        return None
-    blocks, c = [g], g
-    while c != s:
-        c = came[c]
-        blocks.append(c)
-    blocks.reverse()
-    return [(x0w + (bx + 0.5) * BLOCK, y0w + (by + 0.5) * BLOCK, float(ground[bx, by]))
-            for bx, by in blocks]
+    blocks = astar(s, g)
+    return world(blocks) if blocks else None
 
 
 def waypoints(points, every=WAYPOINT_EVERY):
-    """Every `every` world units along the route, and its end."""
+    """Every `every` world units along the route, and its end - and both
+    sides of a gap the route jumps (crossed by the walker's fine planning)."""
     out, run = [], 0.0
     for a, b in zip(points, points[1:]):
-        run += math.dist(a[:2], b[:2])
+        step = math.dist(a[:2], b[:2])
+        if step > 2 * BLOCK:  # a gap: from its one side to the other
+            if not out or out[-1] != a:
+                out.append(a)
+            out.append(b)
+            run = 0.0
+            continue
+        run += step
         if run >= every:
             out.append(b)
             run = 0.0

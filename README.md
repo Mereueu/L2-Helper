@@ -11,13 +11,26 @@ A Windows overlay helper for Lineage II (PC version).
 - **Invite CP / Edit CP**: types `/invite` for each saved name.
 - **Retaliate**: when the attack icon appears, clicks it, holds Ctrl and spams.
 - **A. Ress / A. Party**: accepts resurrections and party invitations.
+- **P. Ress**: when one of your characters in the party dies (HP bar empty in the party
+  window, or the status window of the game in front) and the healer is alive: Spam off, switch
+  to the healer, click the dead character's name in the party window, click the resurrection
+  skill (found by its icon - Blessed Resurrection, built in), switch to the dead character,
+  press OK on the offer, press Z (Auto Hunt), Spam on again. The healer is Thyme unless
+  `party_ress.json` next to the program says `{"healer": "Name"}`.
 - **Multibar**: live previews of every game window; click one to switch. Character names are
   read from each game's CP/HP/MP/VP status window.
 - **Phone**: control the helper and watch the games from a phone (same Wi-Fi, or anywhere via a
-  Cloudflare quick tunnel), with a PIN. Tap = click, hold = right button / camera turn.
+  Cloudflare quick tunnel), with a PIN. Tap = click, hold = right button / camera turn. The
+  phone page can also edit the Spam settings and the CP names (like Edit CP).
 - **Auto Walk**: reads `/loc`, loads the geodata of that area and explores it on planned paths
   round trees, rocks and walls (W + right-button steering, no left clicks). While the game's
   Auto Hunt fights (a target is selected) it holds still; afterwards it reads `/loc` and walks on.
+  It reads which way the camera looks from the minimap's view cone at every step. When `/loc` doesn't
+  change while it walks, it has bumped into something the geodata lacks: it marks that spot as an
+  obstacle (`learned_obstacles.json`, used by later walks),
+  steps back and goes round it.
+  Safety: HP under 40% (no fight) - it sits (`/sit`) until 90%, then stands and walks on; the
+  character dead or a player attacking (the pink attack icon) - it stops.
 - **Patrol / Spots**: up to 4 saved spots ("Save here" types `/loc` and keeps the place, named
   after the game's "Near ..." name); Patrol walks between them round and round, with routes of
   waypoints over several geodata regions for far spots, pausing for Auto Hunt fights.
@@ -53,9 +66,9 @@ the DINOv2 tools also `torch`, `torchvision` and `transformers`.
 ## Geodata (not in the repository)
 
 Auto Walk and Patrol need L2J geodata in a `geodata\` folder next to the program: the region
-files `XX_YY.l2j` from [Zyno/L2J_Geodata_Hi5](https://github.com/Zyno/L2J_Geodata_Hi5)
-(High Five, GPL-3.0, ~950 MB). Areas that didn't exist in High Five (e.g. Replica / Mountain of
-the Gods) have no geodata, so Auto Walk can't walk there.
+files `XX_YY.l2j`, built from the current game client with l2mapconv
+(`l2mapconv.exe --build --client-root "<Lineage II folder>" -- XX_YY`), so newer areas like
+Replica / Mountain of the Gods are covered too.
 Internet access for the phone needs `cloudflared.exe` (Cloudflare's official release) next to
 the program or in `tools\cloudflared\`.
 
