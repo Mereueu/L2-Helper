@@ -839,9 +839,17 @@ def parse_item_tooltip(lines):
     return {"name": name, "qty": qty, "unit": unit, "total": total, "verified": verified}
 
 
+SHOP_SIGN_WORDS = ("privatestore", "storebuy", "storesell", "workshop", "packagesale")
+
+
 def parse_target_name(lines):
     """Pick the target name out of the target window's lines of text.
-    The window shows the name, then "Clan ..." and "Alliance ..." lines."""
+    The window shows the name, then "Clan ..." and "Alliance ..." lines.
+    In town a player shop's floating sign ("<Private Store - Buy>" and what
+    it sells) can sit where the target window goes: that's no target."""
+    if any(line.lstrip().startswith("<") or any(w in compact(line) for w in SHOP_SIGN_WORDS)
+           for line in lines):
+        return None
     for line in lines:
         if not line.lower().startswith(("clan", "alliance")):
             return line
@@ -1020,6 +1028,47 @@ async def read_character_name(engine):
         character_names[hwnd] = name
         save_character_names()
     _name_candidates.pop(hwnd, None)
+
+
+# The bars right of the CP / HP / MP / VP labels, from the CP label's top
+# left: x from BAR_X[0] to BAR_X[1], rows BAR_ROWS below each label's top.
+BAR_X = (-8, 145)
+BAR_ROWS = range(2, 9)
+_status_spot = {}  # game window -> its CP label's top left (client px), last found
+
+
+def read_bar(hwnd, k=1):
+    """How full status bar k is (0 CP, 1 HP, 2 MP), 0..1: the filled part is
+    bright and coloured, the empty part dark. None if the status window isn't
+    on screen. The game must be in front (it reads the screen)."""
+    gx, gy, gw, gh = game_client_rect(hwnd)
+    spot = _status_spot.get(hwnd)
+    if spot:  # look where it was first: a small picture is quick
+        x0, y0 = max(0, spot[0] - 30), max(0, spot[1] - 30)
+        w, h, bgra = capture_region(gx + x0, gy + y0, 240, 110)
+        found = find_status_labels(w, h, bgra)
+        spot = (x0 + found[0][0], y0 + found[0][1]) if found else None
+    if not spot:  # moved (or not found yet): the whole window
+        w, h, bgra = capture_region(gx, gy, gw, gh)
+        found = find_status_labels(w, h, bgra)
+        if not found:
+            _status_spot.pop(hwnd, None)
+            return None
+        spot = found[0]
+    _status_spot[hwnd] = spot
+    lx, ly = spot
+    top = ly + k * STATUS_LABEL_PITCH
+    w, h, bgra = capture_region(gx + lx + BAR_X[0], gy + top, BAR_X[1] - BAR_X[0] + 1, BAR_ROWS[-1] + 1)
+    last = -1
+    for x in range(w):
+        filled = 0
+        for y in BAR_ROWS:
+            i = (y * w + x) * 4
+            b, g, r = bgra[i], bgra[i + 1], bgra[i + 2]
+            filled += max(r, g, b) > 110 and max(r, g, b) - min(r, g, b) > 70
+        if filled >= 2:
+            last = x
+    return (last + 1) / w
 
 
 async def _target_ocr_async(stop_event):
@@ -1430,7 +1479,7 @@ def auto_ress():
     else:
         ress_window.set(game_hwnd())
         ress_on.set()
-        print("A. RESS: on - will press OK on resurrection requests.")
+        print("A. RESS: on - will press OK on resurrection requests (in whichever game is in front).")
 
 
 def auto_party():
@@ -1441,7 +1490,7 @@ def auto_party():
     else:
         party_window.set(game_hwnd())
         party_on.set()
-        print("A. PARTY: on - will press OK on party invitations.")
+        print("A. PARTY: on - will press OK on party invitations (in whichever game is in front).")
 
 
 def _is_ok_green(r, g, b):
@@ -1514,7 +1563,11 @@ async def _ress_async(stop_event):
         front = user32.GetForegroundWindow()
         clicked = False
         for on, window, (area, anchor), find_ok, name, what in watchers:
-            if not on.is_set() or front != window.get():
+            if not on.is_set():
+                continue
+            # Any of the games in front (the window remembered when it was
+            # turned on may be another program, or a game since closed).
+            if front != window.get() and front not in game_windows():
                 continue
             x0, y0, w, h = game_region(area, anchor, front)
             lines = await ocr_region(engine, x0, y0, w, h, RESS_OCR_SCALE)
@@ -1546,6 +1599,347 @@ def ress_loop(stop_event):
         party_on.clear()
 
 
+# PARTY RESS overlay button: while on, watch the party for a character of
+# yours that died (its HP bar empty, in the party window - or the
+# status window of the game in front). If the healer is alive: SPAM off,
+# switch to the healer, click the dead character's name in the party window
+# (target), click the resurrection skill (found on screen by its icon), switch
+# to the dead character, press OK on the resurrection offer, press Z (Auto
+# Hunt on again), SPAM on again as it was.
+PARTY_RESS_SETTINGS_PATH = os.path.join(SCRIPT_DIR, "party_ress.json")  # {"healer": name}
+PARTY_RESS_HEALER = "Thyme"  # the healer, unless party_ress.json says another
+PARTY_RESS_CHECK_SECONDS = 1.0
+PARTY_RESS_DEAD_READINGS = 2  # seen dead this many checks in a row: dead
+PARTY_RESS_RETRY_SECONDS = 30  # wait this long before trying the same character again
+PARTY_RESS_OFFER_SECONDS = 25  # how long to wait for the resurrection offer
+PARTY_RESS_AUTO_HUNT_KEY = 0x5A  # Z: the game's Auto Hunt
+PARTY_RESS_ICON_MATCH = 0.75
+# Blessed Resurrection's icon (24x24 from its middle, the hotkey label left out).
+PARTY_RESS_ICON_PNG = (
+    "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"
+)
+party_ress_on = threading.Event()  # set while PARTY RESS is turned on
+party_ress_busy = threading.Event()  # set while it's resurrecting someone
+
+
+def party_ress_healer():
+    try:
+        with open(PARTY_RESS_SETTINGS_PATH, encoding="utf-8") as f:
+            return str(json.load(f).get("healer") or PARTY_RESS_HEALER)
+    except (OSError, ValueError, AttributeError):
+        return PARTY_RESS_HEALER
+
+
+def party_ress():
+    """PARTY RESS overlay button: start or stop resurrecting the party."""
+    if party_ress_on.is_set():
+        party_ress_on.clear()
+        print("PARTY RESS: off.")
+    else:
+        party_ress_on.set()
+        print(f"PARTY RESS: on - if one of your characters dies, {party_ress_healer()} "
+              "resurrects it.")
+
+
+def read_party(hwnd):
+    """The party window's members in game window hwnd (it must be in front):
+    [{"cp", "hp": 0..1, "name_at": (x, y) screen point of the name}]. Each
+    member is found by its bars: gold CP, red HP and blue MP, 8 px apart."""
+    import numpy as np
+    gx, gy, gw, gh = game_client_rect(hwnd)
+    w, h = min(gw, 480), gh * 3 // 4
+    _, _, bgra = capture_region(gx, gy, w, h)
+    a = np.frombuffer(bgra, np.uint8).reshape(h, w, 4)[..., 2::-1].astype(np.int16)  # RGB
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    bright = (a.max(2) > 100) & (a.max(2) - a.min(2) > 60)
+    blue, red = bright & (b > r + 40), bright & (r > g + 50) & (r > b + 50) & (g < 110)
+    gold = bright & (r > b + 60) & (g > b + 30) & ~red
+
+    def run_end(mask, y, x0, width):
+        """How far the bar in row y is filled, 0..1 (its rightmost lit pixel)."""
+        cols = np.flatnonzero(mask[y, x0:x0 + width])
+        return (cols[-1] + 1) / width if cols.size else 0.0
+
+    read_bar(hwnd, 1)  # where the status window is (its MP bar is no party member)
+    status = _status_spot.get(hwnd)
+    members, y = [], 20
+    while y < h - 6:
+        cols = np.flatnonzero(blue[y])
+        # The top row of an MP bar: a long blue run with no blue right above.
+        if cols.size >= 20 and not blue[y - 1, cols[0]:cols[0] + 20].any():
+            x0 = int(cols[0])
+            if not (status and abs(x0 - status[0]) < 40 and 0 <= y - status[1] < 60):
+                members.append({"x0": x0, "top": y})
+            y += 6
+        else:
+            y += 1
+    # A dead member's entry is greyed out: its bars dim (the MP bar dark
+    # blue). Those count only where the other members' bars start.
+    starts = {m["x0"] for m in members}
+    dim_blue = (b >= 50) & (b - r > 30) & (b - g > 15)
+    for y in range(20, h - 6):
+        cols = np.flatnonzero(dim_blue[y])
+        if cols.size >= 60 and not dim_blue[y - 1, cols[0]:cols[0] + 20].any() \
+                and any(abs(int(cols[0]) - x) <= 2 for x in starts) \
+                and all(abs(y - m["top"]) > 10 for m in members):
+            x0 = min(starts, key=lambda x: abs(x - int(cols[0])))
+            members.append({"x0": x0, "top": y - 1, "dim": True})  # its dim top row shows a row late
+    members.sort(key=lambda m: m["top"])
+    # The bars' full length: the longest MP bar starting at the same place
+    # (players' and summons' bars differ).
+    widths = {}
+    for m in members:
+        cols = np.flatnonzero(blue[m["top"] + 2, m["x0"]:m["x0"] + 220])
+        n = int(np.argmin(np.diff(cols) == 1)) + 1 if cols.size > 1 and not np.all(np.diff(cols) == 1) \
+            else cols.size
+        widths[m["x0"]] = max(widths.get(m["x0"], 0), n)
+    out = []
+    for m in members:
+        x0, top, width = m["x0"], m["top"], max(widths[m["x0"]], 60)
+        dim = m.get("dim", False)
+        out.append({"cp": 0.0 if dim else float(run_end(gold, top - 14, x0, width)),
+                    "hp": 0.0 if dim else float(run_end(red, top - 6, x0, width)), "dim": dim,
+                    "name_at": (gx + x0 + 8, gy + top - 30),
+                    "name_box": (gx + x0 - 32, gy + top - 40, width + 40, 20)})
+    return out
+
+
+async def _party_names(engine, members, known):
+    """Each member's name (the line above its bars) into m["name"]: the one of
+    `known` (your characters' names) it reads as, or "". The chat shows through
+    the party window, so the name is read a few ways - its bright pixels
+    only (white names; white or yellow: the party leader) - and the read
+    words are only compared with the names it can be."""
+    import numpy as np
+    for m in members:
+        x, y, w, h = m["name_box"]
+        _, _, bgra = capture_region(x, y, w, h)
+        a = np.frombuffer(bgra, np.uint8).reshape(h, w, 4)[..., 2::-1].astype(np.int16)
+        white = (a.min(2) >= 95) & (a.max(2) >= 170)
+        yellow = (a[..., 0] >= 170) & (a[..., 1] >= 120) & (a[..., 2] < a[..., 1])
+        grey = a.max(2) - a.min(2)  # a dead member's name is dim grey
+        masks = [(a.max(2) >= 75) & (grey <= 20), (a.max(2) >= 80) & (grey <= 30)] if m.get("dim") \
+            else [white, white | yellow]
+        words = []
+        for mask in masks:
+            grey = np.where(mask, 255, 0).astype(np.uint8)
+            big = np.repeat(np.repeat(grey, 3, 0), 3, 1)
+            pixels = np.repeat(big[..., None], 4, 2).tobytes()
+            for text, *_ in await ocr_boxes(engine, w * 3, h * 3, pixels):
+                words += [re.sub(r"\W", "", word) for word in text.split()]
+        best = max(((difflib_ratio(word, n), n) for word in words for n in known), default=(0, ""))
+        m["name"] = best[1] if best[0] >= 0.7 else ""
+        m["read"] = words
+
+
+def difflib_ratio(a, b):
+    import difflib
+    return difflib.SequenceMatcher(None, compact(a), compact(b)).ratio()
+
+
+def _same_name(read, name):
+    """An OCR'd name and a character name: equal, or nearly (a letter lost)."""
+    return bool(compact(read)) and bool(compact(name)) and difflib_ratio(read, name) >= 0.8
+
+
+def _your_names():
+    return [n for n in (character_names.get(h) for h in game_windows()) if n]
+
+
+def _window_of(name):
+    """Your game window whose character has this name, or None."""
+    return next((h for h in game_windows() if _same_name(character_names.get(h) or "", name)), None)
+
+
+def find_party_ress_icon(hwnd):
+    """Screen centre of the resurrection skill's icon on hwnd's skill bars, or None."""
+    import cv2
+    import numpy as np
+    if not hasattr(find_party_ress_icon, "template"):
+        png = np.frombuffer(base64.b64decode("".join(PARTY_RESS_ICON_PNG)), np.uint8)
+        find_party_ress_icon.template = cv2.imdecode(png, cv2.IMREAD_GRAYSCALE)
+    t = find_party_ress_icon.template
+    gx, gy, gw, gh = game_client_rect(hwnd)
+    top = gh // 2  # the skill bars are in the lower half
+    w, h, bgra = capture_region(gx, gy + top, gw, gh - top)
+    grey = cv2.cvtColor(np.frombuffer(bgra, np.uint8).reshape(h, w, 4), cv2.COLOR_BGRA2GRAY)
+    _, best, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(grey, t, cv2.TM_CCOEFF_NORMED))
+    if best < PARTY_RESS_ICON_MATCH:
+        return None
+    return gx + x + t.shape[1] // 2, gy + top + y + t.shape[0] // 2
+
+
+async def _dead_characters(engine, front, healer):
+    """Your characters that look dead from the game in front, and whether the
+    healer is alive: (set of names, healer alive or None if not seen).
+    Dead = the HP bar empty (the CP bar can stay full)."""
+    dead, healer_alive = set(), None
+    me = character_names.get(front) or ""
+    hp = read_bar(front, 1)
+    if hp is not None:
+        if hp <= 0.01:
+            dead.add(me)
+        if _same_name(me, healer):
+            healer_alive = hp > 0.01
+    members = read_party(front)
+    if any(m["hp"] <= 0.01 for m in members):
+        # Only read the names when it matters.
+        await _party_names(engine, members, set(_your_names()) | {healer})
+        for m in members:
+            if _same_name(m["name"], healer):
+                healer_alive = m["hp"] > 0.01
+            elif m["hp"] <= 0.01 and _window_of(m["name"]):
+                dead.add(character_names.get(_window_of(m["name"])))
+    return {n for n in dead if n}, healer_alive
+
+
+async def _resurrect(engine, name, dead_hwnd, healer, healer_hwnd):
+    """The whole resurrection, start to end. True if it was accepted."""
+    loop_sleep = lambda s: asyncio.to_thread(time.sleep, s)
+    was_spam, spam_target = spam_on.is_set(), spam_window.get()
+    spam_on.clear()
+    print(f"PARTY RESS: {name} died - SPAM off, switching to {healer}.")
+    try:
+        switch_to_game(healer_hwnd)
+        await loop_sleep(1.0)
+        if user32.GetForegroundWindow() != healer_hwnd:
+            print(f"PARTY RESS: {healer}'s game didn't come to the front - giving up.")
+            return False
+        members = read_party(healer_hwnd)
+        await _party_names(engine, members, [name])
+        member = next((m for m in members if m["name"] == name), None)
+        if not member:
+            print(f"PARTY RESS: can't find {name} in {healer}'s party window "
+                  f"(read: {', '.join(' '.join(m['read']) for m in members) or 'nothing'}) - giving up.")
+            return False
+        # Retaliate may hold Ctrl - a Ctrl+click would attack the name clicked.
+        send_inputs([key_event(VK_LCONTROL, up=True)])
+        for _ in range(2):  # click the name, then make sure it's the target
+            click(*member["name_at"])
+            for _ in range(10):
+                await loop_sleep(0.3)
+                if _same_name(current_target.get() or "", name):
+                    break
+            else:
+                continue
+            break
+        else:
+            if ocr_status.get() == "on":
+                print(f"PARTY RESS: clicked {name} in the party window, but the target is "
+                      f"{current_target.get() or 'nothing'} - giving up.")
+                return False
+        icon = find_party_ress_icon(healer_hwnd)
+        if not icon:
+            print(f"PARTY RESS: can't see the resurrection skill on {healer}'s skill bars - giving up.")
+            return False
+        print(f"PARTY RESS: {healer} targets {name} and casts the resurrection.")
+        click(*icon)
+        await loop_sleep(1.0)
+        switch_to_game(dead_hwnd)
+        await loop_sleep(1.0)
+        deadline = time.monotonic() + PARTY_RESS_OFFER_SECONDS
+        while time.monotonic() < deadline:
+            if user32.GetForegroundWindow() == dead_hwnd:
+                x0, y0, w, h = game_region(RESS_REGION, RESS_ANCHOR, dead_hwnd)
+                lines = await ocr_region(engine, x0, y0, w, h, RESS_OCR_SCALE)
+                _, _, bgra = capture_region(x0, y0, w, h)
+
+                def pixel(x, y):
+                    if not (x0 <= x < x0 + w and y0 <= y < y0 + h):
+                        return 0, 0, 0
+                    i = ((y - y0) * w + (x - x0)) * 4
+                    return bgra[i + 2], bgra[i + 1], bgra[i]
+
+                ok = find_ress_ok(lines, pixel)
+                if ok:
+                    print(f"PARTY RESS: {name} accepts the resurrection.")
+                    click(*ok)
+                    await loop_sleep(2.0)
+                    if user32.GetForegroundWindow() == dead_hwnd:
+                        send_inputs([key_event(PARTY_RESS_AUTO_HUNT_KEY),
+                                     key_event(PARTY_RESS_AUTO_HUNT_KEY, up=True)])
+                        print(f"PARTY RESS: {name} - pressed Z (Auto Hunt).")
+                    return True
+            await loop_sleep(1.0)
+        print(f"PARTY RESS: no resurrection offer came for {name} in "
+              f"{PARTY_RESS_OFFER_SECONDS} s.")
+        return False
+    finally:
+        if was_spam:
+            spam_window.set(spam_target)
+            spam_on.set()
+            print("PARTY RESS: SPAM on again.")
+
+
+async def _party_ress_async(stop_event):
+    try:
+        engine = create_ocr_engine()
+    except ImportError:
+        print("PARTY RESS disabled: the OCR packages can't be loaded.")
+        return
+    seen = {}  # name -> checks in a row it looked dead
+    tried = {}  # name -> time.monotonic() of the last try
+    while not stop_event.is_set():
+        await asyncio.to_thread(stop_event.wait, PARTY_RESS_CHECK_SECONDS)
+        front = user32.GetForegroundWindow()
+        if not party_ress_on.is_set() or front not in game_windows():
+            seen.clear()
+            continue
+        healer = party_ress_healer()
+        try:
+            dead, healer_alive = await _dead_characters(engine, front, healer)
+        except Exception as e:
+            print(f"PARTY RESS: couldn't read the party: {e}")
+            continue
+        seen = {n: seen.get(n, 0) + 1 for n in dead}
+        for name, count in seen.items():
+            if count < PARTY_RESS_DEAD_READINGS or time.monotonic() - tried.get(name, -1e9) < PARTY_RESS_RETRY_SECONDS:
+                continue
+            tried[name] = time.monotonic()
+            healer_hwnd, dead_hwnd = _window_of(healer), _window_of(name)
+            if _same_name(name, healer) or healer_alive is False:
+                print(f"PARTY RESS: {name} died, but {healer} is dead too - nothing to do.")
+            elif not healer_hwnd:
+                print(f"PARTY RESS: {name} died, but no game window of {healer} is open.")
+            elif dead_hwnd:
+                party_ress_busy.set()
+                try:
+                    await _resurrect(engine, name, dead_hwnd, healer, healer_hwnd)
+                finally:
+                    party_ress_busy.clear()
+                seen.clear()
+            break
+
+
+def party_ress_loop(stop_event):
+    """While PARTY RESS is on: resurrect your characters with the healer."""
+    try:
+        asyncio.run(_party_ress_async(stop_event))
+    finally:
+        party_ress_on.clear()
+
+
 VK_LCONTROL = 0xA2
 retaliate_on = threading.Event()  # set while RETALIATE is turned on
 retaliate_window = LatestValue()  # the window RETALIATE watches
@@ -1570,11 +1964,12 @@ def _is_glow_pink(r, g, b):
     return r >= 170 and r - g >= 35 and abs(g - b) <= 22 and g >= 90
 
 
-def find_attack_icon(bgra=None, width=None):
+def find_attack_icon(bgra=None, width=None, hwnd=None):
     """Centre (x, y) on screen of the pink attack icon, or None.
     1) find patches of its pink glow (4-pixel grid), 2) at each patch, compare
-    the picture inside with the saved one, a few pixels around, keep the best."""
-    gx, gy, gw, gh = game_client_rect(retaliate_window.get())
+    the picture inside with the saved one, a few pixels around, keep the best.
+    hwnd: the game to look in (default: the one RETALIATE watches)."""
+    gx, gy, gw, gh = game_client_rect(hwnd or retaliate_window.get())
     top, bottom = RETALIATE_MARGINS
     rx, ry, w, h = gx, gy + top, gw, max(1, gh - top - bottom)
     if bgra is None:
@@ -1691,6 +2086,10 @@ geowalk_mode.set("explore")
 GEOWALK_FOLDER = os.path.join(CAPTURE_DIR, "geonav")
 WALK_SPOTS_PATH = os.path.join(SCRIPT_DIR, "walk_spots.json")
 WALK_SPOT_SLOTS = 4
+# While walking: how often to read HP (status window) and look for the attack
+# icon - a player attacking or the character dead stops the walk, low HP
+# makes it sit (tools\l2_geonav.py: LOW_HP, RESTED_HP).
+GEOWALK_VITALS_SECONDS = 1.0
 
 
 def load_walk_spots():
@@ -1732,8 +2131,8 @@ def auto_walk():
         geowalk_on.clear()
         print("AUTO WALK: off.")
     else:
-        _start_geowalk("explore", "AUTO WALK: on - reading /loc, loading the map, exploring. It waits "
-                                  "while Auto Hunt fights. Press AUTO WALK again to stop.")
+        _start_geowalk("explore", "AUTO WALK: on - reading /loc, loading the map, exploring."
+                                  " Press AUTO WALK again to stop.")
 
 
 def patrol():
@@ -1748,7 +2147,7 @@ def patrol():
         print("PATROL: save at least 2 spots first (SPOTS window, 'Save here').")
         return
     _start_geowalk("patrol", f"PATROL: on - walking between {len(spots)} saved spots, round and "
-                             "round. It waits while Auto Hunt fights. Press PATROL again to stop.")
+                             "round. Press PATROL again to stop.")
 
 
 def geowalk_loop(stop_event):
@@ -1771,18 +2170,32 @@ def geowalk_loop(stop_event):
             quit_walk.set()
 
         threading.Thread(target=watch, daemon=True).start()
-        os.makedirs(GEOWALK_FOLDER, exist_ok=True)
         patrolling = geowalk_mode.get() == "patrol"
         label = "PATROL" if patrolling else "AUTO WALK"
+        vitals = LatestValue()
+
+        def read_vitals():  # HP and the attack icon, about once a second
+            while not quit_walk.wait(GEOWALK_VITALS_SECONDS):
+                if user32.GetForegroundWindow() != game:
+                    continue
+                try:
+                    vitals.set({"hp": read_bar(game, 1), "t": time.monotonic(),
+                                "attacked": find_attack_icon(hwnd=game) is not None})
+                except Exception as e:
+                    print(f"{label}: couldn't read HP / the attack icon: {e}")
+
+        threading.Thread(target=read_vitals, name="geowalk-vitals", daemon=True).start()
+        os.makedirs(GEOWALK_FOLDER, exist_ok=True)
         walker = l2_geonav.GeoWalker(
             game, quit_walk,
-            # Auto Hunt fighting (a target), or the helper using the keyboard.
-            busy=lambda: bool(current_target.get()) or overlay_input_open()
-            or scan_running.is_set(),
+            # The helper using the keyboard (not a target: it walks on
+            # through Auto Hunt's fights).
+            busy=lambda: overlay_input_open() or scan_running.is_set(),
             note=lambda text, label=label: print(f"{label}: {text}"),
             folder=GEOWALK_FOLDER, typing_lock=_typing_lock,
-            stops=[(s["x"], s["y"]) for s in walk_spots.get() if s] if patrolling else None,
-            loop=patrolling)
+            stops=[(s["x"], s["y"], s.get("z")) for s in walk_spots.get() if s] if patrolling else None,
+            loop=patrolling, vitals=vitals.get, record=True,
+            show_tip=lambda xy: minimap_dot.set((xy[0], xy[1], time.monotonic())))
         walker.run()
         geowalk_on.clear()
 
@@ -2544,6 +2957,14 @@ def _import_geonav():
     import l2_geonav
     if getattr(sys, "frozen", False):
         return l2_geonav  # packed in the .exe: it can't change while running
+    import l2_geodata
+    import l2_minimap
+    import l2_route
+    import l2_seeing
+    importlib.reload(l2_geodata)  # (first: the others below take it in fresh)
+    importlib.reload(l2_minimap)  # (the compass: l2_geonav takes it in fresh below)
+    importlib.reload(l2_route)  # (long routes)
+    importlib.reload(l2_seeing)  # (recording walks to learn from)
     return importlib.reload(l2_geonav)
 
 
@@ -4301,6 +4722,56 @@ class ScaledTheme:
         return getattr(self._overlay, name)
 
 
+MINIMAP_DOT_SIZE = 12  # pixels across
+MINIMAP_DOT_SHOWN = 2.0  # seconds after the last compass reading it stays shown
+minimap_dot = LatestValue()  # (x, y, when): where Auto Walk / Patrol read the cone from
+
+
+class MinimapDot:
+    """A red dot over the game on the middle of the minimap - where Auto Walk
+    / Patrol read the camera's cone from (they find it themselves; it moves
+    when the minimap changes size, e.g. smaller in towns). Shown while they
+    read it; left out of screenshots (Windows 10 2004+), so the helper never
+    sees it."""
+
+    KEY = "#010203"  # drawn see-through
+
+    def __init__(self, root):
+        top = self.top = tk.Toplevel(root)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.configure(bg=self.KEY)
+        top.attributes("-transparentcolor", self.KEY)
+        s = MINIMAP_DOT_SIZE
+        canvas = tk.Canvas(top, width=s, height=s, bg=self.KEY, highlightthickness=0)
+        canvas.create_oval(1, 1, s - 2, s - 2, fill="#ff2020", outline="#ffffff")
+        canvas.pack()
+        top.update_idletasks()
+        hwnd = user32.GetParent(top.winfo_id())
+        try:  # WDA_EXCLUDEFROMCAPTURE
+            user32.SetWindowDisplayAffinity(hwnd, 0x11)
+        except Exception:
+            pass
+        # Never takes the focus from the game, and clicks go through it.
+        ex = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+        user32.SetWindowLongW(hwnd, -20, ex | 0x08000000 | 0x00000020 | 0x00080000)  # NOACTIVATE, TRANSPARENT, LAYERED
+        top.withdraw()
+        self._shown = False
+        self._follow()
+
+    def _follow(self):
+        spot = minimap_dot.get()
+        show = bool(spot) and time.monotonic() - spot[2] < MINIMAP_DOT_SHOWN
+        if show:
+            self.top.geometry(f"+{round(spot[0]) - MINIMAP_DOT_SIZE // 2}+{round(spot[1]) - MINIMAP_DOT_SIZE // 2}")
+        if show != self._shown:
+            self.top.deiconify() if show else self.top.withdraw()
+            if show:
+                self.top.attributes("-topmost", True)
+            self._shown = show
+        self.top.after(150, self._follow)
+
+
 class ResizeGrip:
     """A small ◢ in a bottom corner of an overlay window: drag it to make
     the window bigger or smaller. get() returns the current size value,
@@ -4432,6 +4903,7 @@ class Overlay:
         # appears, so place it again once it's on screen.
         self._place()
         root.after(100, self._place)
+        self._dot = MinimapDot(root)
         self._refresh()
         self._watch_focus()
 
@@ -4623,7 +5095,9 @@ class Overlay:
         self._ress_button = self._button(fight, "A. Ress", auto_ress)
         self._ress_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._party_button = self._button(fight, "A. Party", auto_party)
-        self._party_button.pack(side="left", fill="x", expand=True)
+        self._party_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._party_ress_button = self._button(fight, "P. Ress", party_ress)
+        self._party_ress_button.pack(side="left", fill="x", expand=True)
         walk = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
         walk.pack(fill="x", pady=(0, self._px(8)))
         fight.pack_configure(pady=(0, gap))
@@ -4787,6 +5261,7 @@ class Overlay:
                       f"{days_left} day{'s' if days_left != 1 else ''} left",
                       self.RED if days_left <= 3 else self.TEXT)
         for button, on, label in ((self._party_button, party_on, "A. Party"),
+                                  (self._party_ress_button, party_ress_on, "P. Ress"),
                                   (self._ress_button, ress_on, "A. Ress"),
                                   (self._retaliate_button, retaliate_on, "Retaliate"),
                                   (self._walk_button, autowalk_on, "2 spots"),
@@ -5845,7 +6320,8 @@ def _phone_state():
         "target": current_target.get() if status == "on" else None,
         "ocr": status,
         "toggles": {"spam": spam_on.is_set(), "retaliate": retaliate_on.is_set(),
-                    "ress": ress_on.is_set(), "party": party_on.is_set()},
+                    "ress": ress_on.is_set(), "party": party_on.is_set(),
+                    "party_ress": party_ress_on.is_set()},
         "spam_keys": " ".join(k for k in settings["keys"] if k),
         "interval_ms": settings["interval_ms"],
         # Everything SPAMEDIT edits, for the phone's Spam settings.
@@ -5853,6 +6329,7 @@ def _phone_state():
                  "windows": settings.get("windows", {}),
                  "min_ms": SPAM_MIN_INTERVAL_MS, "max_ms": SPAM_MAX_INTERVAL_MS},
         "inviting": _typing_lock.locked(),
+        "cp_names": cp_names.get(),  # what EDIT CP edits, for the phone's CP names
         "license_days": (expiry - datetime.date.today()).days if expiry else None,
     }
 
@@ -5983,6 +6460,23 @@ def _phone_spam_settings(body):
     return None
 
 
+def _phone_cp_names(body):
+    """The phone's CP names: the same as EDIT CP - one name per position,
+    "" for an empty position (Invite CP skips it)."""
+    names = body.get("names")
+    if not isinstance(names, list) or len(names) > CP_NAME_SLOTS:
+        return "Bad names."
+    names = [" ".join(str(n).split())[:40] for n in names] + [""] * (CP_NAME_SLOTS - len(names))
+    cp_names.set(names)
+    try:
+        save_names(CP_NAMES_PATH, names)
+    except OSError as e:
+        return f"Couldn't save: {e}"
+    filled = [f"{i + 1}={n}" for i, n in enumerate(names) if n]
+    print(f"PHONE: CP names - {', '.join(filled) or 'none'}.")
+    return None
+
+
 def _phone_action(action, game=None, body=None):
     """What the phone's buttons do - the same as the overlay's."""
     if action == "switch":
@@ -6000,8 +6494,10 @@ def _phone_action(action, game=None, body=None):
         return _phone_pointer(body or {})
     if action == "spam_settings":
         return _phone_spam_settings(body or {})
-    actions = {"spam": spam, "retaliate": retaliate, "ress": auto_ress,
-               "party": auto_party, "invite_cp": invite_cp}
+    if action == "cp_names":
+        return _phone_cp_names(body or {})
+    actions ={"spam": spam, "retaliate": retaliate, "ress": auto_ress,
+               "party": auto_party, "party_ress": party_ress, "invite_cp": invite_cp}
     if action not in actions:
         return "Unknown button."
     print(f"PHONE: {action}")
@@ -6554,6 +7050,9 @@ PHONE_APP_HTML = r"""<!doctype html>
            padding:9px 6px; text-align:center; width:100%; min-width:0; }
   .field.bad { border-color:var(--red); color:var(--red); }
   .wrow { display:grid; grid-template-columns:28px 1fr 1.3fr; align-items:center; gap:8px; margin-bottom:6px; }
+  .cprow { display:grid; grid-template-columns:22px 1fr; align-items:center; gap:8px; margin-bottom:6px; }
+  .cprow span { color:var(--accent); font-weight:600; }
+  .cprow .field { text-align:left; padding-left:10px; }
   .wrow input[type=checkbox] { width:22px; height:22px; accent-color:var(--accent); }
   .wrow .field { text-align:left; }
   .wrow.off { opacity:.45; }
@@ -6588,6 +7087,7 @@ PHONE_APP_HTML = r"""<!doctype html>
       <button data-act="retaliate">Retaliate<span class="state"></span></button>
       <button data-act="ress">A. Ress<span class="state"></span></button>
       <button data-act="party">A. Party<span class="state"></span></button>
+      <button data-act="party_ress" class="wide">P. Ress<span class="state"></span></button>
       <button data-act="invite_cp" class="wide">Invite CP<span class="state"></span></button>
     </div>
     <div class="small" id="spaminfo" style="margin-top:8px"></div>
@@ -6608,6 +7108,19 @@ PHONE_APP_HTML = r"""<!doctype html>
       <div class="grid" style="margin-top:12px">
         <button id="sSave" style="background:var(--accent); color:#1b1006; border:none">Save</button>
         <button id="sCancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" id="cpcard">
+    <div class="head"><div class="label" style="margin:0">CP names</div><button class="mini" id="cpEditBtn">Edit</button></div>
+    <div class="small" id="cpSummary"></div>
+    <div id="cpForm" style="display:none">
+      <div class="sub">One name per position - Invite CP types /invite for each, empty positions are skipped</div>
+      <div id="cpNames"></div>
+      <div class="grid" style="margin-top:12px">
+        <button id="cpSave" style="background:var(--accent); color:#1b1006; border:none">Save</button>
+        <button id="cpCancel">Cancel</button>
       </div>
     </div>
   </div>
@@ -6681,7 +7194,7 @@ function setPicture(box, key, url, stamp) {
   next.src = `${url}?t=${encodeURIComponent(token)}&v=${stamp}`;
 }
 function render(st) {
-  lastState = st; spamSummary(st);
+  lastState = st; spamSummary(st); cpSummary(st);
   $("#app").style.display = "block"; $("#login").style.display = "none";
   // The big screen: the game in use.
   const cur = st.games.find(g => g.in_use) || st.games.find(g => g.front) || st.games[0];
@@ -6697,7 +7210,8 @@ function render(st) {
     badge.className = "badge" + (live ? " live" : "");
     badge.style.display = badge.textContent ? "block" : "none";
   } else badge.style.display = "none";
-  const words = {spam: "spamming", retaliate: "watching", ress: "accepting", party: "accepting"};
+  const words = {spam: "spamming", retaliate: "watching", ress: "accepting", party: "accepting",
+                 party_ress: "watching the party"};
   for (const [k, on] of Object.entries(st.toggles)) {
     const b = document.querySelector(`button[data-act="${k}"]`);
     b.classList.toggle("on", on);
@@ -6801,6 +7315,34 @@ $("#sSave").onclick = async () => {
                 keys: [...document.querySelectorAll("#sKeys .field")].map(i => i.value.trim()),
                 interval_ms: parseInt($("#sInt").value, 10), windows: windows};
   try { render(await api("/api/action", body)); openSpamForm(false); toast("Spam settings saved"); }
+  catch (e) { if (e.message !== "login") toast(e.message); }
+};
+// CP names: the same as Edit CP on the PC, filled when the form opens and
+// saved when you press Save.
+function cpSummary(st) {
+  if (!st.cp_names) return;
+  const filled = st.cp_names.map((n, i) => n && `${i + 1}. ${n}`).filter(Boolean);
+  $("#cpSummary").textContent = filled.join(" · ") || "No names yet";
+}
+function openCpForm(open) {
+  if (open) {
+    const box = $("#cpNames"); box.innerHTML = "";
+    (lastState?.cp_names || []).forEach((n, i) => {
+      const row = document.createElement("div");
+      row.className = "cprow";
+      row.innerHTML = '<span></span><input class="field" maxlength="40" autocapitalize="off" autocomplete="off" spellcheck="false">';
+      row.children[0].textContent = i + 1; row.children[1].value = n;
+      box.appendChild(row);
+    });
+  }
+  $("#cpForm").style.display = open ? "block" : "none";
+  $("#cpEditBtn").style.display = open ? "none" : "";
+}
+$("#cpEditBtn").onclick = () => openCpForm(true);
+$("#cpCancel").onclick = () => openCpForm(false);
+$("#cpSave").onclick = async () => {
+  const names = [...document.querySelectorAll("#cpNames .field")].map(i => i.value.trim());
+  try { render(await api("/api/action", {action: "cp_names", names: names})); openCpForm(false); toast("CP names saved"); }
   catch (e) { if (e.message !== "login") toast(e.message); }
 };
 // The game screen: an MJPEG stream - the PC keeps sending frames over one
@@ -6976,6 +7518,7 @@ def main():
         start_background(geowalk_loop, "auto-walk"),
         start_background(retaliate_loop, "retaliate"),
         start_background(ress_loop, "auto-ress"),
+        start_background(party_ress_loop, "party-ress"),
         start_background(phone_loop, "phone"),
     ]
 

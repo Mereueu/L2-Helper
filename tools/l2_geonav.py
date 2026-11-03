@@ -1,4 +1,4 @@
-"""Walk by the geodata: plan paths round trees, rocks and walls before
+﻿"""Walk by the geodata: plan paths round trees, rocks and walls before
 reaching them, and follow them.
 
     py -3.14 l2_geonav.py <character name> [minutes] [goal x,y]     (as administrator)
@@ -10,19 +10,30 @@ reaching them, and follow them.
   away from trees and walls, then straightened wherever the way is clear (soft
   curves).
 - Driving: W, steered with right-button drags towards the next path point.
-  Each /loc also shows which way we really walked - that corrects the
-  camera's direction (the minimap's cone is unreliable outdoors).
+  Which way the camera looks is read from the minimap's cone at every step
+  (a triangle fitted round its light - l2_minimap.cone_heading); where the
+  cone can't be read, from our own turns and the way each /loc shows we
+  really walked.
+- Lost: no /loc we believe for LOC_LOST seconds while walking, or no path to
+  any spot from where we think we are - W let go and /loc read afresh (and
+  with still no path from there, the walk stops).
 - Goal: the given x,y; or exploring - a new reachable point 1500-3000 units
   away, away from where we've been.
-- Stuck (the position doesn't change while walking): W, A, S, D in turn, then
-  a new path.
+- Blocked by something the geodata lacks (/loc unchanged while walking):
+  the spot ahead is marked as an obstacle (learned_obstacles.json next
+  to the geodata folder, used by every later walk), a step back (S), and a
+  new path round it.
 - A fight (Auto Hunt has a target): hold still, no /loc; after it, read
   /loc again and plan from there. In L2 Helper this is the AUTO WALK button.
+- Safety (in L2 Helper, which reads HP and the attack icon): HP below LOW_HP
+  with no fight - sit (/sit) until RESTED_HP, then /stand; the character
+  dead (HP empty) or a player attacking - the walk stops.
 No left clicks. Esc stops it (from the command line). Log and pictures:
 Capture\\geonav\\<name>_<time>\\.
 """
 import asyncio
 import ctypes
+import json
 import math
 import os
 import random
@@ -39,28 +50,87 @@ import random_clicker as r  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import l2_geodata as G  # noqa: E402
 import l2_minimap as M  # noqa: E402
+import l2_seeing as S  # noqa: E402
 from l2_recorder import find_game  # noqa: E402
 from l2_replay import VK  # noqa: E402
 
 VK_ESCAPE, VK_RETURN = 0x1B, 0x0D
 PER_DEG = -5.67  # mouse counts per degree of camera turn (measured on Tatae)
 LOC_EVERY = 3.0  # seconds between /loc readings while walking
+LOC_EVERY_TIGHT = 1.2  # and where walls are near: less than TIGHT_ROOM units of room
+TIGHT_ROOM, ROOM_MAX = 160, 400  # world units
+Z_JUMP = 300  # world units: a /loc height this far off the last one is taken for misread (3 in a row: believed)
 LOOK_AHEAD = 160  # world units: steer at the path point this far ahead
 ARRIVED = 150  # world units from the goal: there (closer, the direction to it flips about)
-CLEARANCE = 3  # cells: keep this far from trees and walls where possible
+SPOT_NEAR = 250  # world units from a saved spot: near enough, on to the next one
+CLEARANCE = 5  # cells: keep this far from trees and walls where possible (the position runs on a guess between /locs)
 SLOPE_FREE = 8  # height change per cell (16 units) that costs nothing extra (~27 degrees)
 SLOPE_COST = 6  # extra cost of steeper ground, growing with the square of the slope
 TURN_GAIN, TURN_MAX = 0.35, 30  # soft steering (share of the error, counts per step)
+# Steering with the minimap's cone read (the camera's real direction): firmer.
+COMPASS_GAIN, COMPASS_TURN_MAX = 0.6, 120
+COMPASS_TRUST = 2.0  # seconds: the cone read this recently - /loc's walked direction isn't needed
+# The cone must follow our turns (summed over the last COMPASS_WINDOW
+# readings): off by more than this (degrees, or this share of the turning)
+# this many readings in a row, it's not trusted for COMPASS_RETRY seconds.
+COMPASS_SLACK, COMPASS_SLACK_SHARE, COMPASS_BAD, COMPASS_RETRY = 30, 0.5, 4, 20.0
+COMPASS_WINDOW = 8
+TURN_SETTLE = 0.25  # seconds after a turn before the next (steering by the cone)
+COMPASS_JUMP, COMPASS_CONFIRM = 50, 3  # degrees off the expected: stray, unless 3 readings in a row agree
+LOC_LOST = 9.0  # seconds walking without a /loc we believe: stop and read where we are
+# The minimap as odometer (l2_minimap.Odometer): once its scale is known,
+# it runs the position on between /locs - what we really walked, sliding
+# along walls too - so /loc (which stops us to type it) is needed less often,
+# and a stop against a wall shows at once.
+ODO_SAMPLES = 7  # scale measurements (/loc against the minimap) kept; known from 3
+ODO_ANGLE = 25  # degrees: a measurement counts only if both moved the same way
+ODO_LOC_EVERY = 6.0  # seconds between /loc readings with the odometer working...
+ODO_LOC_EVERY_TIGHT = 3.0  # ...and where walls are near
+ODO_STALL = (0.8, 20)  # W held, and in this many seconds moved less than this many units: blocked
+ODO_FALSE_MAX = 3  # "blocked"s the /loc then disproves: the minimap isn't trusted for that any more
+ODO_WAY_OFF = 300  # world units the position run on was off at a /loc: its scale measured afresh
+ODO_ERR_OK = 150  # world units it was off at the last /locs (median): more, and it isn't run on (nor /loc read seldom)
+ODO_HEADING = 6  # map pixels slid (W held, the cone not read): the way we really go, for the camera's
+# The geodata as a collision sensor (with the odometer's position): a wall
+# (or learned obstacle) this near ahead - W let go, turned, on once clear.
+SENSE_STOP = 48  # world units
+SENSE_SIDE = (20, 14)  # degrees to each side, and world units free there needed (more: gaps' sides stop us)
+WALK_TURN_TIGHT = 20  # degrees off: stop walking while turning, where walls are near
+SENSE_SAME, SENSE_OFF = 40, 3.0  # held up that long twice within this many units: the sensor off this many seconds
+SENSE_WAIT = 2.0  # seconds held up by it: our position may be off - read /loc
+STEP_OUT = 56  # world units out of a cell open only some ways, before the path (more than SENSE_STOP)
+REPLAN_EVERY = 1.5  # seconds at least between new paths for the next point being out of sight
+# Blocked by something the geodata doesn't have (/loc unchanged while walking):
+BLOCK_AHEAD, BLOCK_RADIUS = 56, 32  # world units: the obstacle marked this far ahead, this big
+BACK_OFF = 0.4  # seconds of S after bumping
+# Blocked again at the same spot (wedged, e.g. in a tree): run out each way in
+# turn, the way back first (degrees off the camera), this long each, until /loc moves.
+ESCAPE_WAYS = (180, 135, 225, 90, 270, 45, 315, 0)
+ESCAPE_RUN = 0.8
+# Obstacles learned that way, kept for the next walks (next to the geodata folder).
+LEARNED_PATH = os.path.join(os.path.dirname(G.GEO_DIR), "learned_obstacles.json")
+LEARNED_HEIGHT = 200  # world units: a learned obstacle closes cells only near its height
 STEER_SMOOTH = 0.35
 WALK_TURN = 40  # degrees off: stop walking while turning
 EXPLORE_RANGE = (1500, 3000)  # world units to the next exploring goal
 ROUTE_FROM = 3000  # a goal further than this: plan a route of waypoints first (l2_route)
 SEARCH_MARGIN = 120  # cells round start and goal the path search may use
+OPEN_NEAR = 6  # cells: a start or goal boxed in by closed cells moves to an open one this near
+SKIP_REREAD = 3  # waypoints in a row with no path to them: read /loc afresh
+FINE_ROUTE = 12000  # world units: a spot this near is planned to finely (at our height), not by l2_route
+FINE_NODES = 1500000  # cells the floor-following search (l2_geodata's Region.path) may look at
+STAIR_EVERY = 20  # cells (320 units) along that search's path between waypoints
+REGIONS_KEEP = 9  # geodata regions kept loaded (the 9 used last)
+PLAN_CELLS_MAX = 1500 * 1500  # cells: a fine path searched over no more (~24000 units square)
 TURN_SPOT = (0.5, 0.25)  # where the right-button drag starts (share of the view)
 LOC_RE = re.compile(r"Current\s*location\s*[:;.]?\s*(-?\d[\d,.]*)\s*/\s*(-?\d[\d,.]*)(?:\s*/\s*(-?\d[\d,.]*))?",
                     re.I)
 MAX_SPEED = 300  # world units per second: a /loc further off than this is misread
 FIGHT_GRACE = 1.5  # seconds after a fight (target gone) before walking on
+LOW_HP = 0.4  # HP share below which we stop and sit (with no fight going on)...
+RESTED_HP = 0.9  # ...until it's back up to this
+REST_MAX = 300  # seconds of sitting at most, then walk on anyway
+DEAD_READINGS = 3  # HP read as empty this many times in a row (a second apart): dead
 user32 = ctypes.windll.user32
 
 
@@ -72,18 +142,26 @@ def num(text):
     return int(text.replace(",", "").replace(".", ""))
 
 
-def type_loc():
-    """Type /loc into the chat of the game in front (Enter, /loc, Enter)."""
+def type_loc(command="/loc"):
+    """Type a chat command (/loc, /sit...) into the game in front (Enter, it, Enter)."""
     r.press_key(VK_RETURN)
     time.sleep(0.15)
-    r.type_text("/loc")
+    r.type_text(command)
     r.press_key(VK_RETURN)
 
 
 # "15,472 / 142,880 / -2,688" (the height may be missing - wrapped to the next line)
-COORD_RE = re.compile(r"(-?\d{1,3}(?:,\d{3})+|-?\d{2,6})\s*/\s*(-?\d{1,3}(?:,\d{3})+|-?\d{2,6})"
-                      r"\s*/\s*(-?\d{1,3}(?:,\d{3})*|-?\d{1,6})?")
+# (the OCR reads a thousands comma as a dot now and then)
+COORD_RE = re.compile(r"(-?\d{1,3}(?:[,.]\d{3})+|-?\d{2,6})\s*/\s*(-?\d{1,3}(?:[,.]\d{3})+|-?\d{2,6})"
+                      r"\s*/\s*(-?\d{1,3}(?:[,.]\d{3})*|-?\d{1,6})?")
 NEAR_RE = re.compile(r"^\s*\(?\s*Near\s+(?:the\s+)?([^)]{2,40})\)?", re.I)
+# Longer lines wrap otherwise ("Current Location: 188,426 /", "-78,400 /",
+# and the heights in a column of their own: "-7,080 (near the").
+_NUM = r"-?\d{1,3}(?:[,.]\d{3})+|-?\d{1,6}"
+X_ONLY_RE = re.compile(rf"({_NUM})\s*/\s*$")
+Y_NEXT_RE = re.compile(rf"^\s*({_NUM})\s*/\s*({_NUM})?\s*$")
+Z_ALONE_RE = re.compile(rf"^\s*({_NUM})\s*\(\s*near\b", re.I)
+Z_WRAPPED_RE = re.compile(rf"^\s*({_NUM})\s*(?:\(|$)")  # a wrapped height: the number alone (not "9 days")
 
 
 def read_loc_line(game, engine):
@@ -97,17 +175,56 @@ def read_loc_lines(game, engine):
     """All 'Current location' readings shown in the system-message window,
     oldest first: ([(x, y, z or None), ...], newest place name or None)."""
     gx, gy, gw, gh = r.game_client_rect(game)
-    lines = asyncio.run(r.ocr_lines(engine, *r.capture_region(
+    boxes = asyncio.run(r.ocr_boxes(engine, *r.capture_region(
         gx, gy + int(gh * 0.12), int(gw * 0.3), int(gh * 0.8), 2)))
+    return parse_loc_lines(screen_rows(boxes))
+
+
+def screen_rows(boxes):
+    """The OCR's pieces of text (text, x0, y0, x1, y1) put back together as
+    the rows on screen, top to bottom: it may cut one row into columns (the
+    numbers of a /loc line apart from its label) and give them in any order."""
+    rows = []  # [centre y, height, [(x0, text), ...]]
+    for text, x0, y0, x1, y1 in sorted(boxes, key=lambda b: (b[2] + b[4]) / 2):
+        cy, h = (y0 + y1) / 2, max(1, y1 - y0)
+        if rows and abs(cy - rows[-1][0]) < 0.5 * min(h, rows[-1][1]):
+            rows[-1][2].append((x0, text))
+        else:
+            rows.append([cy, h, [(x0, text)]])
+    return [" ".join(t for _, t in sorted(parts)) for _, _, parts in rows]
+
+
+def parse_loc_lines(lines):
+    """read_loc_lines from the OCR's lines of the system-message window."""
     lines = [line.replace(" ,", ",") for line in lines]
     # The OCR may read the window as two columns - all the "Current
     # location:" labels first, then all the number lines - so the number
     # lines ("x / y / z", the height sometimes on the next line) are read on
     # their own; they come top to bottom, the newest last.
-    coords = []
+    coords, used, heights = [], set(), []
     for i, line in enumerate(lines):
+        if i in used:
+            continue
+        zm = Z_ALONE_RE.match(line)
+        if zm:
+            try:
+                heights.append(num(zm.group(1)))
+            except ValueError:
+                pass
+            continue
         m = COORD_RE.search(line)
         if not m:
+            # "...: x /" with "y /" (or "y / z") on the next line
+            xm = X_ONLY_RE.search(line)
+            ym = Y_NEXT_RE.match(lines[i + 1]) if xm and i + 1 < len(lines) else None
+            if ym:
+                used.add(i + 1)
+                try:
+                    z = num(ym.group(2)) if ym.group(2) else None
+                    coords.append((num(xm.group(1)), num(ym.group(1)),
+                                   z if z is None or abs(z) <= 20000 else None))
+                except ValueError:
+                    pass
             continue
         try:
             x, y = num(m.group(1)), num(m.group(2))
@@ -115,7 +232,11 @@ def read_loc_lines(game, engine):
         except ValueError:
             continue
         if z is None and i + 1 < len(lines):  # the height wrapped onto the next line
-            nz = re.match(r"\s*(-?\d[\d,]*)", lines[i + 1])
+            nz = Z_WRAPPED_RE.match(lines[i + 1])
+            if nz and i + 2 < len(lines) and Z_ALONE_RE.match(lines[i + 1]) and Z_ALONE_RE.match(lines[i + 2]):
+                nz = None  # not its own: the first of a column of heights (matched up below)
+            elif nz and Z_ALONE_RE.match(lines[i + 1]):
+                used.add(i + 1)
             if nz:
                 try:
                     z = num(nz.group(1))
@@ -126,9 +247,13 @@ def read_loc_lines(game, engine):
         coords.append((x, y, z))
     if not coords:
         return [], None
+    # Heights read in a column of their own: the newest last, as the readings.
+    for k in range(1, min(len(coords), len(heights)) + 1):
+        if coords[-k][2] is None:
+            coords[-k] = (coords[-k][0], coords[-k][1], heights[-k])
     # The place name: "(Near the Town of Dion)" - often split over lines/columns.
     text = " ".join(lines)
-    names = re.findall(r"Near\s+(?:the\s+)?([A-Z][^()]{1,40}?)\)", text)
+    names = re.findall(r"(?i:near)\s+(?:the\s+)?([A-Z][^()]{1,40}?)\)", text)
     name = names[-1].split(":")[-1].strip() if names else None  # not "Current location: ..."
     return coords, name or None
 
@@ -169,12 +294,53 @@ class GeoMap:
 
     def __init__(self):
         self.regions = {}
+        # Cells (world x // 16, y // 16, height) closed by obstacles we bumped
+        # into that the geodata lacks - kept in LEARNED_PATH for the next walks.
+        self.learned = {}
+        try:
+            with open(LEARNED_PATH, encoding="utf-8") as f:
+                self.learned = {(int(x), int(y)): int(z) for x, y, z in json.load(f)}
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def block(self, x, y, z, radius=BLOCK_RADIUS):
+        """Close the cells round world (x, y) at height z and keep them."""
+        cx, cy, n = int(x // G.CELL), int(y // G.CELL), int(math.ceil(radius / G.CELL))
+        for dx in range(-n, n + 1):
+            for dy in range(-n, n + 1):
+                if math.hypot(dx, dy) * G.CELL <= radius:
+                    self.learned[(cx + dx, cy + dy)] = int(z)
+        try:
+            temp = LEARNED_PATH + ".tmp"
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump([[x, y, z] for (x, y), z in self.learned.items()], f)
+            os.replace(temp, LEARNED_PATH)
+        except OSError:
+            pass
 
     def region(self, x, y):
-        key = G.region_of(x, y)
-        if key not in self.regions:
-            self.regions[key] = G.Region(*key)
-        return self.regions[key]
+        return self._region(G.region_of(x, y))
+
+    def _region(self, key):
+        """Region key, loaded if need be; only the REGIONS_KEEP used last are
+        kept (a long patrol crosses many - each takes tens of MB)."""
+        reg = self.regions.pop(key, None) or G.Region(*key)
+        self.regions[key] = reg  # (now the newest)
+        while len(self.regions) > REGIONS_KEEP:
+            del self.regions[next(iter(self.regions))]
+        return reg
+
+    def room(self, at, z, reach=ROOM_MAX):
+        """World units from world point at (height z) to the nearest cell
+        that isn't open all round (a wall, a drop, a learned obstacle) - up to reach."""
+        c, n = (int(at[0] // G.CELL), int(at[1] // G.CELL)), int(reach // G.CELL)
+        nswe, _ = self.window(c[0] - n, c[1] - n, c[0] + n + 1, c[1] + n + 1, z)
+        if nswe is None:
+            return 0.0
+        closed = np.argwhere(nswe != 15)
+        if not len(closed):
+            return float(reach)
+        return min(float(reach), float(np.hypot(*(closed - n).T).min()) * G.CELL)
 
     def plan(self, start, goal, z):
         """A* on cells (8 directions) between start and goal (world x, y),
@@ -185,6 +351,8 @@ class GeoMap:
         g = (int(goal[0] // G.CELL), int(goal[1] // G.CELL))
         x0, y0 = min(s[0], g[0]) - SEARCH_MARGIN, min(s[1], g[1]) - SEARCH_MARGIN
         x1, y1 = max(s[0], g[0]) + SEARCH_MARGIN, max(s[1], g[1]) + SEARCH_MARGIN
+        if (x1 - x0) * (y1 - y0) > PLAN_CELLS_MAX:
+            return None  # too far for this (that's l2_route's job)
         nswe, zz = self.window(x0, y0, x1, y1, z)
         if nswe is None:
             return None
@@ -207,7 +375,13 @@ class GeoMap:
         slope[:, :-1] = np.maximum(slope[:, :-1], dzy)
         penalty = penalty + SLOPE_COST * np.clip((slope - SLOPE_FREE) / G.CELL, 0, None) ** 2
         ls, lg = (s[0] - x0, s[1] - y0), (g[0] - x0, g[1] - y0)
-        if not (0 <= lg[0] < free.shape[0] and 0 <= lg[1] < free.shape[1]) or not free[lg]:
+        if not (0 <= lg[0] < free.shape[0] and 0 <= lg[1] < free.shape[1]):
+            return None
+        # Standing (or a spot saved) right against a wall or statue: the cells
+        # there are often closed on one side, which counts as closed - start
+        # (end) at the nearest open cell instead, the bit to it walked straight.
+        ls, lg = self._open_pair(free, ls, lg)
+        if ls is None:
             return None
         free[ls] = True
         import heapq
@@ -261,11 +435,9 @@ class GeoMap:
         for rx in range(x0 // n + G.TILE_X_OFFSET, (x1 - 1) // n + G.TILE_X_OFFSET + 1):
             for ry in range(y0 // n + G.TILE_Y_OFFSET, (y1 - 1) // n + G.TILE_Y_OFFSET + 1):
                 key = (rx, ry)
-                if key not in self.regions:
-                    if not os.path.exists(os.path.join(G.GEO_DIR, f"{rx}_{ry}.l2j")):
-                        continue
-                    self.regions[key] = G.Region(rx, ry)
-                reg = self.regions[key]
+                if key not in self.regions and not os.path.exists(os.path.join(G.GEO_DIR, f"{rx}_{ry}.l2j")):
+                    continue
+                reg = self._region(key)
                 gx0, gy0 = (rx - G.TILE_X_OFFSET) * n, (ry - G.TILE_Y_OFFSET) * n  # region's first cell
                 ax0, ay0 = max(x0, gx0), max(y0, gy0)
                 ax1, ay1 = min(x1, gx0 + n), min(y1, gy0 + n)
@@ -274,12 +446,56 @@ class GeoMap:
                 found = True
                 nswe[ax0 - x0:ax1 - x0, ay0 - y0:ay1 - y0] = reg.nswe[ax0 - gx0:ax1 - gx0, ay0 - gy0:ay1 - gy0]
                 zz[ax0 - x0:ax1 - x0, ay0 - y0:ay1 - y0] = reg.z[ax0 - gx0:ax1 - gx0, ay0 - gy0:ay1 - gy0]
-                for (cx, cy), layers in reg.layers.items():  # the layer at our height
+                # The layer at our height, where there are several: the
+                # window's cells looked up, or the region's multilayer cells
+                # gone through - whichever are fewer.
+                if (ax1 - ax0) * (ay1 - ay0) < len(reg.layers):
+                    cells = ((c, reg.layers.get(c)) for c in
+                             ((wx - gx0, wy - gy0) for wx in range(ax0, ax1) for wy in range(ay0, ay1)))
+                else:
+                    cells = reg.layers.items()
+                for (cx, cy), layers in cells:
                     wx, wy = cx + gx0, cy + gy0
-                    if ax0 <= wx < ax1 and ay0 <= wy < ay1:
+                    if layers and ax0 <= wx < ax1 and ay0 <= wy < ay1:
                         h, v = min(layers, key=lambda l: abs(l[0] - z))
                         zz[wx - x0, wy - y0], nswe[wx - x0, wy - y0] = h, v
+        for (wx, wy), bz in self.learned.items():  # obstacles we bumped into
+            if x0 <= wx < x1 and y0 <= wy < y1 and abs(int(zz[wx - x0, wy - y0]) - bz) < LEARNED_HEIGHT:
+                nswe[wx - x0, wy - y0] = 0
         return (nswe, zz) if found else (None, None)
+
+    @staticmethod
+    def _open_near(free, c, reach=OPEN_NEAR):
+        """[(distance, cell)]: c if it is open, else the open cells within
+        reach cells. (Not c with only an open cell beside it: that one may be
+        past a corner, which the path never cuts.)"""
+        x, y = c
+        if free[x, y]:
+            return [(0.0, c)]
+        return [(math.hypot(dx, dy), (x + dx, y + dy)) for dx in range(-reach, reach + 1)
+                for dy in range(-reach, reach + 1)
+                if 0 <= x + dx < free.shape[0] and 0 <= y + dy < free.shape[1] and free[x + dx, y + dy]]
+
+    @classmethod
+    def _open_pair(cls, free, s, g):
+        """Open cells to start and end at for start s and goal g (they
+        themselves if open; else the nearest open ones) - joined to each
+        other: the nearest open cell to a start on a wall's line can be on
+        the wall's wrong side. (None, None) if there are none."""
+        import cv2
+        near_s, near_g = cls._open_near(free, s), cls._open_near(free, g)
+        if not near_s or not near_g:
+            return None, None
+        _, lab = cv2.connectedComponents(free.astype(np.uint8), connectivity=4)  # 4: no corners cut
+        best_g = {}
+        for d, c in near_g:
+            if d < best_g.get(lab[c], (1e9,))[0]:
+                best_g[lab[c]] = (d, c)
+        pairs = [(d + best_g[lab[c]][0], c, best_g[lab[c]][1]) for d, c in near_s if lab[c] in best_g]
+        if not pairs:
+            return None, None
+        _, a, b = min(pairs)
+        return a, b
 
     @staticmethod
     def _clear(free, dist, a, b):
@@ -300,6 +516,8 @@ class GeoMap:
             if G.region_of(x, y) != G.region_of(*here):
                 continue
             cx, cy = reg.cell_of(x, y)
+            if not (5 <= cx < G.REGION_CELLS - 5 and 5 <= cy < G.REGION_CELLS - 5):
+                continue  # (the cells round it would run off the region)
             h, n = reg.layer_at(cx, cy, z)
             if n != 15 or abs(h - z) > 600:
                 continue
@@ -313,6 +531,33 @@ class GeoMap:
         return None
 
 
+ROUTES_PATH = os.path.join(os.path.dirname(G.GEO_DIR), "learned_routes.json")
+ROUTE_NEAR = 1500  # world units: a route planned from this near (to the same spot) is used again
+
+
+def _route_key(start, dest):
+    """Routes are kept by where they start (rounded to ROUTE_NEAR) and the exact spot."""
+    return f"{round(start[0] / ROUTE_NEAR)},{round(start[1] / ROUTE_NEAR)}>{dest[0]:.0f},{dest[1]:.0f}"
+
+
+def _load_routes():
+    try:
+        with open(ROUTES_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_routes(routes):
+    try:
+        temp = ROUTES_PATH + ".tmp"
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(routes, f)
+        os.replace(temp, ROUTES_PATH)
+    except OSError:
+        pass
+
+
 class GeoWalker:
     """Walks one character by the geodata until told to stop.
 
@@ -321,27 +566,47 @@ class GeoWalker:
     helper typing something); after that it reads /loc and plans again.
     esc_stops: Esc ends it (the command line); in the helper the button does.
     note(text): where to log. folder: where path pictures go (or None).
+    vitals(): the newest {"hp": 0..1 or None, "attacked": bool, "t": when read}
+    or None - read in the background (the helper): a player attacking or the
+    character dead ends the walk; low HP makes it sit until HP is back up.
     """
 
     def __init__(self, game, stop, busy=lambda: False, esc_stops=False, note=print,
-                 folder=None, goal=None, typing_lock=None, stops=None, loop=False):
+                 folder=None, goal=None, typing_lock=None, stops=None, loop=False,
+                 vitals=lambda: None, show_tip=lambda xy: None, dot=None, record=False):
         self.game, self.stop, self.busy = game, stop, busy
+        self.record = record  # keep pictures + what we knew, for teaching l2_seeing
+        self.rec = None
+        self.show_tip = show_tip  # given the screen (x, y) the compass reads the cone from
+        self.vitals = vitals
+        self.hp = None  # the newest HP share read
+        self._vitals_t = None  # when the vitals we've seen were read
+        self._empty = 0  # HP read as empty this many times in a row
         self.esc_stops, self.note, self.folder = esc_stops, note, folder
         # Where to go: one goal, or saved spots walked in turn (loop: round
         # and round). None of them: explore.
         self.stops = [tuple(s[:2]) for s in (stops or ([goal] if goal else []))]
+        # Their heights, when saved with them: of floors stacked there, the one meant.
+        self.stop_z = {tuple(s[:2]): s[2] for s in (stops or []) if len(s) > 2 and s[2] is not None}
         self.loop = loop
         self.typing_lock = typing_lock
         self.held = set()
         self.camera = None  # map degrees the camera looks (= where W walks)
         self.geo = GeoMap()
+        self.routes = _load_routes()  # long routes planned before (learned_routes.json)
         self.mm = M.MiniMap()
+        self.odo = M.Odometer()
+        self.odo_now = None  # the odometer's last reading (map pixels walked east, south) or None
+        self.w_down = None  # when W was pressed (None: not held)
         self.engine = None
         self.reached = self.stuck = 0
+        self.turned = 0.0  # degrees turned since the cone was last read
 
     # -- input
     def key(self, k, down):
         r.send_inputs([r.key_event(VK[k], up=not down)])
+        if k == "W" and down != (k in self.held):
+            self.w_down = time.monotonic() if down else None
         (self.held.add if down else self.held.discard)(k)
 
     def release_all(self):
@@ -356,6 +621,7 @@ class GeoWalker:
         r.send_inputs([r.mouse_input(r.MOUSEEVENTF_MOVE, int(counts), 0)])
         time.sleep(0.04)
         r.send_inputs([r.mouse_input(r.MOUSEEVENTF_RIGHTUP)])
+        self.turned += int(counts) / PER_DEG
         if self.camera is not None:
             self.camera = (self.camera + int(counts) / PER_DEG) % 360
 
@@ -364,6 +630,16 @@ class GeoWalker:
             raise Stop("turned off")
         if self.esc_stops and user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
             raise Stop("you pressed Esc")
+        v = self.vitals()
+        if not v or v["t"] == self._vitals_t:
+            return
+        self._vitals_t = v["t"]
+        if v["attacked"]:
+            raise Stop("a player is attacking (the attack icon) - Retaliate fights back if it's on")
+        self.hp = v["hp"]
+        self._empty = self._empty + 1 if self.hp is not None and self.hp <= 0.01 else 0
+        if self._empty >= DEAD_READINGS:
+            raise Stop("the character died (HP empty)")
 
     def can_act(self):
         """The game in front and nothing else going on (no fight, no typing)."""
@@ -389,6 +665,49 @@ class GeoWalker:
                 free_since = None
             time.sleep(0.2)
 
+    def command(self, text):
+        """Type a chat command (keys let go first). True if it was typed."""
+        self.release_all()
+        lock = self.typing_lock
+        if lock is not None and not lock.acquire(timeout=5):
+            return False
+        try:
+            if not self.can_act():
+                return False
+            type_loc(text)
+            return True
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def rest_if_low(self):
+        """HP low and no fight: stop and sit (/sit) until HP is back up to
+        RESTED_HP, then stand (/stand). Auto Hunt fights whatever comes - we
+        sit down again after it. True if we rested (then where we are must
+        be read again)."""
+        if self.hp is None or self.hp >= LOW_HP or not self.can_act():
+            return False
+        self.note(f"HP {self.hp:.0%} - sitting until it's back to {RESTED_HP:.0%}")
+        self.release_all()
+        start, sitting, free_since = time.monotonic(), False, time.monotonic()
+        while self.hp is not None and self.hp < RESTED_HP:
+            self.check()
+            if time.monotonic() - start > REST_MAX:
+                self.note(f"still HP {self.hp:.0%} after {REST_MAX} s - walking on")
+                break
+            if not self.can_act():  # a fight: Auto Hunt stands up for it
+                sitting, free_since = False, None
+            elif free_since is None:
+                free_since = time.monotonic()
+            elif not sitting and time.monotonic() - free_since >= FIGHT_GRACE:
+                sitting = self.command("/sit")
+            time.sleep(0.5)
+        if sitting and self.can_act():
+            self.command("/stand")
+            time.sleep(1.5)  # getting up takes a moment
+        self.note(f"rested (HP {self.hp:.0%})" if self.hp is not None else "rested")
+        return True
+
     # -- where am I
     def read_loc(self):
         """Type /loc and read the newest 'Current location' line. W is let go
@@ -396,42 +715,106 @@ class GeoWalker:
         if self.engine is None:
             self.engine = r.create_ocr_engine()
         was_walking = "W" in self.held
-        self.release_all()
-        lock = self.typing_lock
-        if lock is not None and not lock.acquire(timeout=5):
+        typed = time.monotonic()  # (W let go: we stand where /loc says from now on)
+        if not self.command("/loc"):
             return None
-        try:
-            if not self.can_act():
-                return None
-            type_loc()
-        finally:
-            if lock is not None:
-                lock.release()
         time.sleep(0.7)  # the new line takes a moment to show
         found = read_loc_line(self.game, self.engine)
+        if self.rec is not None and found:
+            self.rec.event(t=typed, loc=list(found[:3]))
         if was_walking and self.can_act():
             self.key("W", True)
         return found[:3] if found else None
 
-    def camera_from_minimap(self):
+    def record_frame(self, heading, pos):
+        """For teaching l2_seeing: a picture of the game now (if one is due)."""
+        if self.rec is None or time.monotonic() - self.rec.last < S.RECORD_EVERY:
+            return
         gx, gy, gw, gh = r.game_client_rect(self.game)
-        w, h, b = r.capture_scaled(gx, gy, gw, gh, gw, gh)
-        info = self.mm.read(Image.frombuffer("RGBA", (w, h), b, "raw", "BGRA", 0, 1).convert("RGB"))
-        return info["heading"] if info and info["heading"] is not None else None
+        w, h, b = r.capture_scaled(gx, gy, gw, gh, S.RECORD_SIZE[0], S.RECORD_SIZE[1])
+        self.rec.frame(Image.frombuffer("RGBA", (w, h), b, "raw", "BGRA", 0, 1),
+                       camera=heading, pos=[round(pos[0]), round(pos[1])])
 
-    def unstick(self):
+    def read_compass(self, expect=None):
+        """The camera's map angle (degrees) from the minimap's cone, or None
+        (expect: where it should point, if known - see MiniMap.compass)."""
+        gx, gy, gw, gh = r.game_client_rect(self.game)
+        x0, y0, x1, y1 = M.search_box(gw, gh)
+        w, h, b = r.capture_scaled(gx + x0, gy + y0, x1 - x0, y1 - y0, x1 - x0, y1 - y0)
+        a = np.asarray(Image.frombuffer("RGBA", (w, h), b, "raw", "BGRA", 0, 1).convert("RGB"))
+        tip, heading = self.mm.compass(a, x0, y0, expect)
+        if tip is not None:  # the helper shows it: a red dot on the minimap's middle
+            self.show_tip((gx + tip[0], gy + tip[1]))
+        self.odo_now = self.odo.update(self.mm.grey, self.mm.tip) if self.mm.grey is not None else None
+        return heading
+
+    def bumped_into(self, loc, z):
+        """Blocked at loc: mark what's ahead (the way the camera looks) as an
+        obstacle and step back."""
+        a = math.radians(self.camera)
+        self.geo.block(loc[0] + math.cos(a) * BLOCK_AHEAD, loc[1] - math.sin(a) * BLOCK_AHEAD, z)
+        if self.rec is not None:
+            self.rec.event(blocked=[loc[0], loc[1], z], camera=self.camera)
+        try:  # a picture of what stopped us (Capture\blocked\)
+            folder = os.path.join(os.path.dirname(G.GEO_DIR), "Capture", "blocked")
+            os.makedirs(folder, exist_ok=True)
+            gx, gy, gw, gh = r.game_client_rect(self.game)
+            w, h, b = r.capture_scaled(gx, gy, gw, gh, gw, gh)
+            Image.frombuffer("RGBA", (w, h), b, "raw", "BGRA", 0, 1).convert("RGB").save(os.path.join(
+                folder, time.strftime("%Y-%m-%d_%H-%M-%S") + f"_{loc[0]}_{loc[1]}.png"))
+        except Exception:
+            pass
         self.release_all()
-        for k in random.sample(["A", "D"], 2) + ["S"]:
+        if self.can_act():
+            self.key("S", True)
+            time.sleep(BACK_OFF)
+            self.key("S", False)
+
+    def face(self, heading):
+        """Turn the camera to map angle heading (checked on the minimap's cone)."""
+        for _ in range(4):
+            seen = self.read_compass(self.camera)
+            if seen is not None:
+                self.camera = seen
+            err = M.angle_diff(heading, self.camera)
+            if abs(err) < 10:
+                return
+            self.turn(err * PER_DEG)
+            time.sleep(0.25)
+
+    def escape(self, loc):
+        """Wedged at loc: face each way in turn (the way back first), run
+        ESCAPE_RUN seconds, read /loc. The /loc once out of there, or None."""
+        # Turned by the mouse alone, each way relative to the last (not by
+        # the cone: where it's misread - dark caves - the turns would keep
+        # facing the same wall).
+        facing = 0
+        for off in ESCAPE_WAYS:
             self.check()
             if not self.can_act():
-                return
-            self.key(k, True)
-            time.sleep(0.7)
-            self.key(k, False)
+                return None
+            self.release_all()
+            self.turn(M.angle_diff(off, facing) * PER_DEG)
+            facing = off
+            time.sleep(TURN_SETTLE)
+            self.key("W", True)
+            time.sleep(ESCAPE_RUN)
+            out = self.read_loc()
+            self.release_all()
+            if out is not None and math.dist(out[:2], loc[:2]) > 40:
+                self.note(f"out at {out} (ran {off} degrees off where we faced)")
+                return out
+        return None
 
     # -- the walk
     def run(self):
         try:
+            if self.record:
+                try:
+                    self.rec = S.DriveRecorder()
+                    self.note(f"recording the walk for l2_seeing: {self.rec.folder}")
+                except OSError as e:
+                    self.note(f"can't record the walk: {e}")
             self._run()
         except Stop as e:
             self.note(f"stopped: {e}")
@@ -441,6 +824,30 @@ class GeoWalker:
         finally:
             self.release_all()
             self.note(f"reached {self.reached} goals, stuck {self.stuck} times")
+            if self.rec is not None:
+                self.rec.close()
+
+    def _step_out(self, pos, z, toward):
+        """Standing on a cell the geodata opens only some ways (a wall's or
+        a ledge's edge - the game won't let us leave it any other way): a
+        point STEP_OUT units off the way it's open nearest the way to toward,
+        or None (open all round, or no way out)."""
+        if z is None:
+            return None
+        try:
+            reg = self.geo.region(*pos)
+            _, n = reg.layer_at(*reg.cell_of(*pos), z)
+        except Exception:
+            return None
+        if n == 15:
+            return None
+        want = math.degrees(math.atan2(-(toward[1] - pos[1]), toward[0] - pos[0])) % 360
+        ways = [a for a in range(0, 360, 15)
+                if S._free_along(self.geo, pos[0], pos[1], z, a, STEP_OUT, entry=False) >= STEP_OUT]
+        if not ways:
+            return None
+        a = math.radians(min(ways, key=lambda w: abs(M.angle_diff(w, want))))
+        return pos[0] + math.cos(a) * STEP_OUT, pos[1] - math.sin(a) * STEP_OUT
 
     def _next_stop_possible(self, i):
         """Is there a spot after spot i (round and round: always)?"""
@@ -471,16 +878,58 @@ class GeoWalker:
         jumps = []  # far-off /loc readings (spot, time) waiting to be confirmed
         good_t = last_loc_t  # when the last believed /loc was read
         self.note(f"start at {loc} (region {G.region_of(*loc[:2])})")
-        self.camera = self.camera_from_minimap() or 90.0
+        self.camera = self.read_compass()
+        compass_t = time.monotonic() if self.camera is not None else -100.0
+        if self.camera is None:
+            self.camera = 90.0
+            self.note("the minimap's cone isn't readable - steering by /loc only")
         visited, path, goal = [], None, None
         stop_i = 0  # which of self.stops we're heading for
+
+        # Floor heights of waypoints from the floor-following search: a leg
+        # is planned at the height halfway (on a ramp over another floor,
+        # the floor nearest our own height can be the one underneath).
+        heights = {}
 
         def route_to(dest):
             """Waypoints to dest: just dest when it's near, else a route over
             the geodata (l2_route) cut into waypoints. None: no way there."""
-            if math.dist(pos, dest) <= ROUTE_FROM:
-                return [dest]
+            # Not too far: finely, at our own height - l2_route sees only a
+            # region's main ground (wrong underground, e.g. Imperial Tomb).
+            if math.dist(pos, dest) <= FINE_ROUTE:
+                self.release_all()
+                wps = None
+                if z is not None and G.region_of(*pos) == G.region_of(*dest):
+                    # Cell by cell, following the ground's height from one
+                    # cell to the next: stairs and ramps between floors too.
+                    reg, dest_z = self.geo.region(*pos), self.stop_z.get(tuple(dest))
+                    cells = reg.path(pos, dest, z, max_nodes=FINE_NODES, goal_z=dest_z)
+                    if cells is None and dest_z is not None:  # no floor that near its height
+                        cells = reg.path(pos, dest, z, max_nodes=FINE_NODES)
+                    if cells:
+                        wps = [tuple(c[:2]) for c in cells[STAIR_EVERY::STAIR_EVERY]]
+                        heights.update((tuple(c[:2]), c[2]) for c in cells[STAIR_EVERY::STAIR_EVERY])
+                        heights[tuple(dest)] = cells[-1][2]
+                if wps is None and math.dist(pos, dest) <= ROUTE_FROM:
+                    return [dest]  # near (in another region): planned to on the way
+                if wps is None:
+                    path = self.geo.plan(pos, dest, z)
+                    if path:
+                        wps = [tuple(p) for p in path[1:]]
+                if wps is not None:
+                    if not wps or math.dist(wps[-1], dest) > 1:
+                        wps.append(tuple(dest))
+                    self.note(f"route to {dest[0]:.0f},{dest[1]:.0f}: planned finely,"
+                              f" {sum(math.dist(a, b) for a, b in zip([pos] + wps, wps)):.0f} units,"
+                              f" {len(wps)} waypoints")
+                    return wps
+            # Planned before from near here (a patrol's legs come round again)?
+            kept = self.routes.get(_route_key(pos, dest))
+            if kept:
+                self.note(f"route to {dest[0]:.0f},{dest[1]:.0f}: as planned before, {len(kept)} waypoints")
+                return [tuple(w) for w in kept]
             import l2_route
+            self.release_all()  # planning a route takes a while: don't run on blind meanwhile
             self.note(f"planning a route to {dest[0]:.0f},{dest[1]:.0f} ({math.dist(pos, dest):.0f} units)...")
             points = l2_route.route(pos, dest, progress=None)
             if not points:
@@ -489,6 +938,8 @@ class GeoWalker:
             wps = [p[:2] for p in l2_route.waypoints(points)] + [dest]
             self.note(f"route: {sum(math.dist(a[:2], b[:2]) for a, b in zip(points, points[1:])):.0f}"
                       f" units, {len(wps)} waypoints")
+            self.routes[_route_key(pos, dest)] = [list(w) for w in wps]
+            _save_routes(self.routes)
             if self.folder:
                 try:
                     l2_route.draw(points, wps, os.path.join(self.folder, f"route_{stop_i + 1}.png"))
@@ -499,6 +950,9 @@ class GeoWalker:
         instant, arrived_t = 0, -10.0  # spots reached one right after another (no walking)
         route = []  # waypoints still ahead to the current stop (the last is the stop)
         if self.stops:
+            # Round the spots in their order, starting with the nearest.
+            first = min(range(len(self.stops)), key=lambda i: math.dist(pos, self.stops[i]))
+            self.stops = self.stops[first:] + self.stops[:first]
             route = route_to(self.stops[0])
             if route is None:
                 return
@@ -507,19 +961,108 @@ class GeoWalker:
                 self.note(f"walking between {len(self.stops)} spots" + (", round and round" if self.loop else ""))
         speed, steer_err, walk_since = 0.0, 0.0, None
         next_report = 0.0
+        no_path = 0  # spots skipped in a row for having no path to them
+        skipped = 0  # waypoints skipped in a row for the same
+        tight = None  # walls near where we are or head for (None: not worked out since the last /loc)
+        odd_z = []  # /loc heights far off ours in a row (believed once 3 agree)
+        wedged_at = None  # where we were last blocked (blocked there again: wedged)
+        # The cone as a compass: trusted while it follows our turns.
+        compass_ok, compass_retry, compass_bad, prev_seen, compass_hist = True, 0.0, 0, None, []
+        turned_at = 0.0  # when we last turned the camera
+        odd = None  # stray-looking cone readings in a row (accepted once COMPASS_CONFIRM agree)
+        self.turned = 0.0
+        reread_for_no_path = False  # /loc read afresh for that already (since the last path)
+        # World units per minimap pixel, measured against /loc (the newest
+        # last) - for each size of minimap (a town's is smaller, zoomed in).
+        odo_scale = {}
+        odo_err = []  # how far the odometer's position was off each /loc (the last few)
+        odo_pos = None  # where the odometer alone puts us since the last /loc
+        odo_prev = None  # (odometer reading, epoch) at the last look: the position runs on from there
+        odo_mark = None  # (reading, epoch, (x, y)) at the last /loc believed: the scale measured from there
+        odo_track = []  # (time, reading, epoch) while W is held: has the map stopped sliding?
+        odo_false = 0  # "blocked"s the /loc disproved
+        sensed_t = None  # since when a wall sensed right ahead (the geodata) holds us up
+        replanned_t, replanned_at = 0.0, None  # when and where the path was last planned afresh for being out of sight
+        sense_held_at, sense_off_until = None, 0.0  # where the geodata last held us up too long; it's off till
+
+        def minimap_kind():
+            return None if self.mm.buttons is None else (self.mm.buttons[0] // 8, self.mm.buttons[1] // 8)
+
+        def scale_now():
+            samples = odo_scale.get(minimap_kind(), [])
+            return float(np.median(samples)) if len(samples) >= 3 else None
+
+        def on_blocked(loc, how):
+            """Blocked at loc (just read there): mark what's ahead as an
+            obstacle and step back - or, blocked at the same spot again,
+            wedged: try running out each way. The /loc we're at after it, or
+            None (no way out)."""
+            nonlocal wedged_at
+            self.check()  # (turned off meanwhile: W let go - not a wall)
+            if not self.can_act():  # (another window in front took W - not a wall either)
+                return loc
+            self.stuck += 1
+            again = wedged_at is not None and math.dist(loc[:2], wedged_at) < 25
+            wedged_at = tuple(loc[:2])
+            if not again:
+                self.note(f"BLOCKED at {loc} ({how}) - marked as an obstacle, stepping back, new path")
+                self.bumped_into(loc, loc[2])
+                return loc
+            self.note(f"BLOCKED again at {loc} - wedged: trying to run out each way")
+            out = self.escape(loc)
+            wedged_at = None
+            if out is None:
+                self.note("can't get out of here - stopping")
+                return None
+            return (out[0], out[1], out[2] if out[2] is not None else loc[2])
+
+        def reread(why):
+            """Let go of W and read /loc afresh: where we think we are may be
+            wrong. False if it can't be read (or there's no geodata there)."""
+            nonlocal pos, last_loc, last_loc_t, z, good_t, path, walk_since, jumps, odo_mark, odo_pos
+            odo_mark, odo_pos = None, None
+            self.release_all()
+            self.note(f"{why} - stopping to read where we are")
+            loc = self._start_here()
+            # Standing still, a fresh /loc says the same: one far off where we
+            # can have got to is believed only once a second one agrees with it.
+            for _ in range(3):
+                if loc is None or math.dist(loc[:2], last_loc[:2]) <= \
+                        MAX_SPEED * (time.monotonic() - good_t) + 500:
+                    break
+                again = self._start_here()
+                if again is None or math.dist(again[:2], loc[:2]) <= 60:
+                    break
+                self.note(f"/loc read {loc}, then {again} - reading once more")
+                loc = again
+            if loc is None:
+                return False
+            pos, last_loc, last_loc_t, z = [float(loc[0]), float(loc[1])], loc, time.monotonic(), loc[2]
+            good_t, jumps = last_loc_t, []
+            seen_locs.add(tuple(loc[:2]))
+            path, walk_since = None, None
+            self.note(f"now at {loc}")
+            return True
+
         while True:
             self.check()
-            # A fight (or the game not in front): hold still, then start afresh from /loc.
-            if self.wait_until_free():
+            # A fight (or the game not in front), or low HP: hold still (or
+            # sit), then start afresh from /loc.
+            if self.wait_until_free() or self.rest_if_low():
                 loc = self._start_here()
                 if loc is None:
                     return
                 pos, last_loc, last_loc_t, z = [float(loc[0]), float(loc[1])], loc, time.monotonic(), loc[2]
                 good_t = last_loc_t
                 seen_locs.add(tuple(loc[:2]))
-                path, walk_since = None, None
+                path, walk_since, odo_mark, odo_pos = None, None, None, None
                 continue
             now = time.monotonic()
+            # Walking on a guess for too long (/loc not read, or not believed).
+            if "W" in self.held and now - good_t > LOC_LOST + (ODO_LOC_EVERY if scale_now() else 0):
+                if not reread(f"no /loc for {now - good_t:.0f} s"):
+                    return
+                continue
             if goal is None:
                 goal = self.geo.random_goal(pos, z, visited)
                 path = None
@@ -532,15 +1075,37 @@ class GeoWalker:
                     while len(route) > 1 and math.dist(pos, route[1]) < math.dist(route[0], route[1]):
                         route.pop(0)
                     goal = route[0]
-                path = self.geo.plan(pos, goal, z)
+                there = heights.get(tuple(goal))
+                path = self.geo.plan(pos, goal, z if there is None or z is None else (z + there) / 2)
                 if not path:
                     if route and len(route) > 1:
                         self.note(f"no path to waypoint {goal[0]:.0f},{goal[1]:.0f} - the next one")
                         route.pop(0)
                         goal = route[0]
+                        skipped += 1
+                        # Several in a row: more likely we're not where we think
+                        # - or (again after reading /loc) stuck where we are:
+                        # the further waypoints won't do better, so the spot
+                        # counts as out of reach.
+                        if skipped >= SKIP_REREAD:
+                            if reread_for_no_path:
+                                route[:] = route[-1:]
+                                goal = route[0]
+                            else:
+                                reread_for_no_path, skipped = True, 0
+                                if not reread(f"no path to {SKIP_REREAD} waypoints in a row"):
+                                    return
                         continue
                     self.note(f"no path to {goal[0]:.0f},{goal[1]:.0f} - another goal")
                     if self.stops:  # this spot can't be reached: on to the next one
+                        no_path += 1
+                        if no_path >= len(self.stops):  # none of them: are we where we think?
+                            if reread_for_no_path:
+                                self.note("still no path to any spot from here - stopping")
+                                return
+                            reread_for_no_path, no_path = True, 0
+                            if not reread(f"no path to any spot from {pos[0]:.0f},{pos[1]:.0f}"):
+                                return
                         if not self._next_stop_possible(stop_i):
                             return
                         stop_i = (stop_i + 1) % len(self.stops)
@@ -552,6 +1117,11 @@ class GeoWalker:
                     visited.append(tuple(goal))
                     goal = None
                     continue
+                no_path, skipped, reread_for_no_path = 0, 0, False
+                out = self._step_out(pos, z, path[0])
+                if out is not None:  # (the path starts from the open cell nearest us)
+                    path.insert(0, out)
+                    self.note(f"standing on a cell open only some ways - stepping out to {out[0]:.0f},{out[1]:.0f} first")
                 self.note(f"path to {goal[0]:.0f},{goal[1]:.0f}: {len(path)} points,"
                           f" {sum(math.dist(a, b) for a, b in zip([pos] + path, path)):.0f} units"
                           + (f" ({len(route)} waypoints left)" if route else ""))
@@ -561,7 +1131,12 @@ class GeoWalker:
                                   os.path.join(self.folder, f"plan_{len(visited):03d}.png"))
                     except Exception:
                         pass  # only a picture (e.g. a path over a region border)
-            if math.dist(pos, goal) < ARRIVED:
+            # A spot needn't be met exactly: near it (on its floor) is there.
+            spot = self.stops[stop_i] if self.stops else None
+            if spot and math.dist(pos, spot) < SPOT_NEAR and (
+                    z is None or spot not in self.stop_z or abs(z - self.stop_z[spot]) <= G.GOAL_Z_NEAR):
+                goal, route = spot, []
+            if math.dist(pos, goal) < ARRIVED or goal == spot and math.dist(pos, goal) < SPOT_NEAR:
                 self.note(f"arrived at {goal[0]:.0f},{goal[1]:.0f}")
                 self.reached += 1
                 visited.append(tuple(goal))
@@ -574,11 +1149,11 @@ class GeoWalker:
                     self.note(f"reached spot {stop_i + 1} of {len(self.stops)}")
                     # Spots right next to each other count as reached at once:
                     # a whole round of those without walking - nothing to patrol.
-                    instant = instant + 1 if math.dist(pos, self.stops[stop_i]) < ARRIVED and                         time.monotonic() - arrived_t < 1.0 else 0
+                    instant = instant + 1 if math.dist(pos, self.stops[stop_i]) < SPOT_NEAR and time.monotonic() - arrived_t < 1.0 else 0
                     arrived_t = time.monotonic()
                     if instant >= len(self.stops):
                         self.release_all()
-                        self.note(f"the spots are all within {ARRIVED} units of each other - save them"
+                        self.note(f"the spots are all within {SPOT_NEAR} units of each other - save them"
                                   " further apart (stopping)")
                         return
                     if not self._next_stop_possible(stop_i):
@@ -595,35 +1170,207 @@ class GeoWalker:
                 self.release_all()
                 goal, path = None, None
                 continue
-            # Steer at the path point at least LOOK_AHEAD away.
-            while len(path) > 1 and math.dist(pos, path[0]) < LOOK_AHEAD:
+            # Steer at the path point at least LOOK_AHEAD away - of those we
+            # can walk straight to (by the geodata): steering at one further
+            # on cuts the corner, into what the path goes round.
+            def in_sight(p):
+                if z is None:
+                    return True
+                d = math.dist(pos, p)
+                a = math.degrees(math.atan2(-(p[1] - pos[1]), p[0] - pos[0])) % 360
+                return S._free_along(self.geo, pos[0], pos[1], z, a, int(d) + S.RAY_STEP, entry=False) >= d - 16
+
+            while len(path) > 1 and math.dist(pos, path[0]) < LOOK_AHEAD and in_sight(path[1]):
                 path.pop(0)
+            # Off the path (a wall between us and it): a new one from here. (Not
+            # for its first point next to us - the open cell it starts from,
+            # when we stand on a wall's edge - nor again until we've moved.)
+            if math.dist(pos, path[0]) > OPEN_NEAR * G.CELL + 4 and not in_sight(path[0]) \
+                    and now - replanned_t > REPLAN_EVERY \
+                    and (replanned_at is None or math.dist(pos, replanned_at) > 48):
+                replanned_t, replanned_at = now, tuple(pos)
+                path = None
+                continue
             tx, ty = path[0]
             want = math.degrees(math.atan2(-(ty - pos[1]), tx - pos[0])) % 360  # map angle
+            # Which way the camera really looks: the minimap's cone (when
+            # readable), else what our turns and the last /loc make of it.
+            if not compass_ok and now >= compass_retry:
+                compass_ok, prev_seen, compass_bad, compass_hist = True, None, 0, []
+            # (Read even when the cone isn't trusted: the minimap's odometer.)
+            seen = self.read_compass(None if prev_seen is None else (prev_seen + self.turned) % 360)
+            if not compass_ok:
+                seen = None
+            if seen is not None and prev_seen is not None:
+                # A reading far from where the cone should be (the last one
+                # plus what we turned since) is a stray one (something drawn
+                # over the cone for a moment) - unless the next ones agree
+                # with it (the camera really was turned, e.g. by hand).
+                if abs(M.angle_diff(seen, (prev_seen + self.turned) % 360)) > COMPASS_JUMP:
+                    odd = (odd or []) + [seen]
+                    if len(odd) < COMPASS_CONFIRM or any(abs(M.angle_diff(o, seen)) > 15 for o in odd[-COMPASS_CONFIRM:]):
+                        seen = None
+                    else:
+                        odd, compass_hist, self.turned = None, [], 0.0
+                        prev_seen = seen  # really turned: start again from here
+                else:
+                    odd = None
+            if seen is not None and prev_seen is not None:
+                # Over the last readings, the cone should have turned about as
+                # much as we turned it (summed: the game's camera finishes a
+                # turn a moment later, so one reading alone can lag).
+                compass_hist = (compass_hist + [(self.turned, M.angle_diff(seen, prev_seen))])[-COMPASS_WINDOW:]
+                turned = sum(t for t, _ in compass_hist)
+                moved = sum(c for _, c in compass_hist)
+                amount = sum(abs(t) for t, _ in compass_hist)
+                if len(compass_hist) >= COMPASS_WINDOW // 2 and (amount >= 40 or abs(moved) >= 60) \
+                        and abs(moved - turned) > max(COMPASS_SLACK, COMPASS_SLACK_SHARE * amount):
+                    compass_bad += 1
+                    if compass_bad >= COMPASS_BAD:
+                        compass_ok, compass_retry, seen = False, now + COMPASS_RETRY, None
+                        compass_t, compass_hist = -100.0, []
+                        self.note("the minimap's cone doesn't follow our turns - steering by /loc for a while")
+                else:
+                    compass_bad = 0
+            if seen is not None:
+                prev_seen, self.turned = seen, 0.0
+                self.camera, compass_t = seen, now
+                if "W" in self.held:
+                    self.record_frame(seen, pos)
             err = M.angle_diff(want, self.camera)
-            steer_err = (1 - STEER_SMOOTH) * steer_err + STEER_SMOOTH * err
-            walk = abs(steer_err) < WALK_TURN
+            if seen is not None:
+                steer_err = err  # measured, not guessed: no smoothing needed
+            else:
+                steer_err = (1 - STEER_SMOOTH) * steer_err + STEER_SMOOTH * err
+            walk = abs(steer_err) < (WALK_TURN_TIGHT if tight else WALK_TURN) \
+                and sensed_t is None  # (not into a wall sensed ahead)
             if walk and "W" not in self.held:
                 self.key("W", True)
                 walk_since = walk_since or now
             elif not walk and "W" in self.held:
                 self.key("W", False)
-            if abs(steer_err) > 3:
-                self.turn(float(np.clip(steer_err * TURN_GAIN * PER_DEG, -TURN_MAX, TURN_MAX)))
+            # (Steering by the cone: let the last turn land first - the game's
+            # camera finishes it a moment later, and turning again on a
+            # reading from before that overshoots.)
+            if abs(steer_err) > 3 and (seen is None or now - turned_at >= TURN_SETTLE):
+                gain, most = (COMPASS_GAIN, COMPASS_TURN_MAX) if seen is not None else (TURN_GAIN, TURN_MAX)
+                self.turn(float(np.clip(steer_err * gain * PER_DEG, -most, most)))
+                turned_at = time.monotonic()
             time.sleep(0.12)
             dt = time.monotonic() - now
-            if "W" in self.held and speed > 0:  # run the position on between /locs
+            # Run the position on between /locs: by what the minimap slid (once
+            # its scale is known), else by where the camera looks and our speed.
+            scale, odo = scale_now(), self.odo_now
+            # (Trusted for where we are only while it has kept near /loc - on
+            # some minimaps it slips: then /loc as often as without it.)
+            # (odo_pos: the position by the odometer alone since the last /loc,
+            # kept even when not used - to see whether it may be again.)
+            odo_good = bool(scale) and (len(odo_err) < 3 or float(np.median(odo_err[-4:])) <= ODO_ERR_OK)
+            if scale and odo is not None and odo_prev is not None and odo_prev[1] == self.odo.epoch \
+                    and odo_pos is not None:
+                odo_pos[0] += (odo[0] - odo_prev[0][0]) * scale
+                odo_pos[1] += (odo[1] - odo_prev[0][1]) * scale
+            else:
+                odo_pos = None  # (lost track, or no scale: no comparing until the next /loc)
+            if odo_good and odo_pos is not None:
+                pos[0], pos[1] = odo_pos
+            elif "W" in self.held and speed > 0:
                 a = math.radians(self.camera)
                 pos[0] += math.cos(a) * speed * dt
                 pos[1] -= math.sin(a) * speed * dt
+            odo_prev = (odo, self.odo.epoch) if odo is not None else None
+            # W held, but the map has stopped sliding under us: a wall (seen at
+            # once - no waiting for /loc). /loc says where, and whether so.
+            if scale and odo is not None and self.w_down is not None and odo_false < ODO_FALSE_MAX:
+                odo_track = [p for p in odo_track if p[2] == self.odo.epoch and p[0] >= self.w_down
+                             and now - p[0] <= ODO_STALL[0] + 0.3] + [(now, odo, self.odo.epoch)]
+                first = odo_track[0]
+                if now - first[0] >= ODO_STALL[0] and math.dist(first[1], odo) * scale < ODO_STALL[1]:
+                    odo_track = []
+                    loc = self.read_loc()
+                    t_loc = time.monotonic()
+                    if loc is not None:
+                        loc = loc if loc[2] is not None else (loc[0], loc[1], z)
+                        if math.dist(loc[:2], pos) > 120:  # we did move: the minimap misled us
+                            odo_false += 1
+                            self.note(f"the minimap looked still, but /loc says {loc} - not blocked")
+                            if math.dist(loc[:2], pos) < 600:
+                                pos, z = [float(loc[0]), float(loc[1])], loc[2]
+                                last_loc, last_loc_t, good_t, odo_mark = loc, t_loc, t_loc, None
+                            continue
+                        out = on_blocked(loc, "the minimap stopped sliding")
+                        if out is None:
+                            return
+                        pos, z = [float(out[0]), float(out[1])], out[2]
+                        last_loc, last_loc_t, good_t = out, time.monotonic(), time.monotonic()
+                        seen_locs.add(tuple(out[:2]))
+                        path, odo_mark, odo_prev = None, None, None
+                        continue
+                # The cone not read: the way the map slides is the way W takes us.
+                first = odo_track[0]
+                if now - compass_t > COMPASS_TRUST and math.dist(first[1], odo) >= ODO_HEADING:
+                    travel = math.degrees(math.atan2(-(odo[1] - first[1][1]), odo[0] - first[1][0])) % 360
+                    self.camera = (self.camera + 0.5 * M.angle_diff(travel, self.camera)) % 360
+            else:
+                odo_track = []
+            # A known wall right ahead (the geodata, learned obstacles): don't
+            # walk into it - stand, turn to the path, walk on once it's clear.
+            # (On the odometer's position, or on the guess between /locs - a stop
+            # for nothing costs a turn, and SENSE_WAIT later a fresh /loc.)
+            # (And a little to each side: our heading is a few degrees off at
+            # times, and turning walks a curve.)
+            # (Held up here twice already: it may see a wall the game lets us
+            # past - off a while, the bumper alone then.)
+            ahead = min([S._free_along(self.geo, pos[0], pos[1], z, self.camera, SENSE_STOP + 16, entry=False)]
+                        + [S._free_along(self.geo, pos[0], pos[1], z, self.camera + side, SENSE_SIDE[1] + 8,
+                                         entry=False) * SENSE_STOP / SENSE_SIDE[1]
+                           for side in (-SENSE_SIDE[0], SENSE_SIDE[0])]) \
+                if z is not None and now >= sense_off_until else None
+            if ahead is not None and ahead < SENSE_STOP:
+                if "W" in self.held:
+                    self.key("W", False)
+                if sensed_t is None:
+                    sensed_t = now
+                    self.note(f"wall {ahead:.0f} units ahead in the geodata (at {pos[0]:.0f},{pos[1]:.0f},"
+                              f" facing {self.camera:.0f}) - stopped, turning to the path")
+            else:
+                sensed_t = None
+            if sensed_t and now - sensed_t > SENSE_WAIT:
+                sensed_t, last_loc_t, path = None, 0.0, None  # held up too long: where are we really?
+                if sense_held_at is not None and math.dist(pos, sense_held_at) < SENSE_SAME:
+                    sense_off_until, sense_held_at = now + SENSE_OFF, None
+                    self.note(f"held up by the geodata here again - walking on without it for {SENSE_OFF:.0f} s")
+                else:
+                    sense_held_at = tuple(pos)
 
             # /loc now and then: the true position, our real direction and speed.
-            if time.monotonic() - last_loc_t >= LOC_EVERY and self.can_act():
+            # Sooner where walls are near (corridors, doorways): between
+            # readings we steer on a guess, and there it needn't be far off.
+            # (The minimap's odometer makes the guess a good one: less often.)
+            if tight is None:
+                tight = min(self.geo.room(pos, z), self.geo.room(path[0], z) if path else ROOM_MAX) < TIGHT_ROOM
+            if odo_good and odo is not None:
+                every = ODO_LOC_EVERY_TIGHT if tight else ODO_LOC_EVERY
+            else:
+                every = LOC_EVERY_TIGHT if tight else LOC_EVERY
+            if time.monotonic() - last_loc_t >= every and self.can_act():
+                tight = None  # (worked out again from the new reading)
                 walking = "W" in self.held
+                odo_at = (odo, self.odo.epoch) if odo is not None else None
                 loc = self.read_loc()
                 t_loc = time.monotonic()
                 if loc is not None and loc[2] is None:
                     loc = (loc[0], loc[1], z)  # the height was cut off: keep the last one
+                # A height far off the last one: misread (digits lost: "-3"
+                # for "-3,192") - kept as the last, unless 3 readings agree on it.
+                if loc is not None and z is not None and abs(loc[2] - z) > Z_JUMP:
+                    odd_z.append(loc[2])
+                    if len(odd_z) >= 3 and max(odd_z[-3:]) - min(odd_z[-3:]) <= Z_JUMP:
+                        odd_z = []
+                    else:
+                        loc = (loc[0], loc[1], z)
+                elif loc is not None:
+                    odd_z = []
                 # An older line read again (the new one not shown yet): the very
                 # same spot as an earlier reading - other than the last - is stale.
                 if loc is not None and loc[:2] in seen_locs and loc[:2] != tuple(last_loc[:2]):
@@ -653,22 +1400,49 @@ class GeoWalker:
                 elif loc is not None:
                     jumps = []
                 if loc is not None:
+                    # The minimap's scale: how far it slid against how far /loc says we went.
+                    if odo_at is not None and odo_mark is not None and odo_mark[1] == odo_at[1]:
+                        px = (odo_at[0][0] - odo_mark[0][0], odo_at[0][1] - odo_mark[0][1])
+                        wd = (loc[0] - odo_mark[2][0], loc[1] - odo_mark[2][1])
+                        if math.hypot(*px) >= 8 and math.hypot(*wd) >= 80:
+                            off = M.angle_diff(math.degrees(math.atan2(px[1], px[0])),
+                                               math.degrees(math.atan2(wd[1], wd[0])))
+                            if abs(off) <= ODO_ANGLE:
+                                kind = minimap_kind()
+                                odo_scale[kind] = (odo_scale.get(kind, []) + [math.hypot(*wd) / math.hypot(*px)])[-ODO_SAMPLES:]
+                                if len(odo_scale[kind]) == 3:
+                                    self.note(f"minimap odometer: {scale_now():.1f} units per map pixel"
+                                              " - running on it between /locs")
+                            else:
+                                self.note(f"minimap odometer: slid {off:.0f} degrees off the way /loc says"
+                                          " we went - not counted")
+                    odo_mark = (odo_at[0], odo_at[1], loc[:2]) if odo_at is not None else None
                     moved = math.dist(loc[:2], last_loc[:2])
                     if walking and 40 <= moved and t_loc - good_t < 2 * LOC_EVERY + 2 \
                             and reachable(loc[:2], last_loc[:2], t_loc - good_t):
-                        travel = math.degrees(math.atan2(-(loc[1] - last_loc[1]), loc[0] - last_loc[0])) % 360
-                        self.camera = (self.camera + 0.7 * M.angle_diff(travel, self.camera)) % 360
+                        if time.monotonic() - compass_t > COMPASS_TRUST:  # no cone: the walked direction
+                            travel = math.degrees(math.atan2(-(loc[1] - last_loc[1]), loc[0] - last_loc[0])) % 360
+                            self.camera = (self.camera + 0.7 * M.angle_diff(travel, self.camera)) % 360
                         v = moved / max(0.5, t_loc - good_t)
                         speed = 0.6 * speed + 0.4 * v if speed else v
+                    if scale and odo_pos is not None:
+                        odo_err = (odo_err + [round(math.dist(odo_pos, loc[:2]))])[-6:]
+                        if odo_err[-1] > ODO_WAY_OFF:  # the scale (or the minimap) misled us: measure afresh
+                            odo_scale.pop(minimap_kind(), None)
+                            self.note(f"minimap odometer {odo_err[-1]} units off /loc - measuring its scale again")
                     if math.dist(pos, loc[:2]) > 250:
                         path = None  # far off the estimate: plan again from the true spot
                     pos, z = [float(loc[0]), float(loc[1])], loc[2]
                     if walking and moved < 25 and walk_since and t_loc - walk_since > 2:
-                        self.stuck += 1
-                        self.note(f"STUCK at {loc} - trying A, D, S")
-                        self.unstick()
-                        path = None
+                        out = on_blocked(loc, "/loc unchanged")
+                        if out is None:
+                            return
+                        if out is not loc:  # (ran out of a wedge)
+                            loc = out
+                            pos, z, t_loc = [float(loc[0]), float(loc[1])], loc[2], time.monotonic()
+                        path, odo_mark = None, None
                     last_loc, last_loc_t, good_t = loc, t_loc, t_loc
+                    odo_pos = list(pos)
                     seen_locs.add(tuple(loc[:2]))
                 else:
                     last_loc_t = t_loc
@@ -676,7 +1450,8 @@ class GeoWalker:
                 next_report = time.monotonic() + 5
                 self.note(f"at {pos[0]:.0f},{pos[1]:.0f}  goal {goal[0]:.0f},{goal[1]:.0f}"
                           f" ({math.dist(pos, goal):.0f} away)  camera {self.camera:.0f}  want {want:.0f}"
-                          f"  speed {speed:.0f}/s  walking {'W' in self.held}")
+                          f"  speed {speed:.0f}/s  walking {'W' in self.held}"
+                          + (f"  odometer {scale:.1f}/px, off {odo_err} at the last /locs" if scale else ""))
 
 
 def main():

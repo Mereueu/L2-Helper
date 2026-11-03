@@ -23,6 +23,7 @@ REGION_SIZE = REGION_CELLS * CELL  # 32768
 TILE_X_OFFSET, TILE_Y_OFFSET = 20, 18  # world (0, 0) is in region 20_18
 EAST, WEST, SOUTH, NORTH = 1, 2, 4, 8
 MAX_STEP = 48  # z change between neighbouring cells you can still walk (world units)
+GOAL_Z_NEAR = 150  # a goal's floor: within this of the height asked for (/loc's z is a bit off the ground)
 
 # The geodata\ folder next to the program (the .exe when packed, else next to tools\).
 GEO_DIR = os.path.join(os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False)
@@ -93,9 +94,10 @@ class Region:
         return int(self.z[cx, cy]), int(self.nswe[cx, cy])
 
     # -- paths
-    def path(self, start, goal, z, max_nodes=400000):
+    def path(self, start, goal, z, max_nodes=400000, goal_z=None):
         """A* from world point start (x, y) to goal (x, y), walking at height
-        about z. Returns a list of world points (x, y, z) or None."""
+        about z (and arriving at about goal_z, if given: of floors stacked
+        there, that one). Returns a list of world points (x, y, z) or None."""
         s, g = self.cell_of(*start), self.cell_of(*goal)
         n = REGION_CELLS
         moves = [(1, 0, EAST, WEST), (-1, 0, WEST, EAST), (0, 1, SOUTH, NORTH), (0, -1, NORTH, SOUTH)]
@@ -106,7 +108,7 @@ class Region:
         seen = 0
         while heap:
             _, cost, c, cz = heapq.heappop(heap)
-            if c == g:
+            if c == g and (goal_z is None or abs(cz - goal_z) <= GOAL_Z_NEAR):
                 out, key = [], (c, cz)
                 while key in came or key == (s, sz):
                     out.append((*self.world_of(*key[0]), key[1]))
