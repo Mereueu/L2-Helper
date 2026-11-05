@@ -1376,7 +1376,7 @@ class GeoWalker:
             # so take it every step - breadcrumbs are close together and must
             # not be advanced on dead-reckoning drift. (/loc still runs on its
             # schedule below for speed, heading and the odometer.)
-            if self.path_mode and self.reader is not None:
+            if (self.path_mode or self.wasd) and self.reader is not None:
                 try:
                     mloc = self.reader.location()
                 except Exception:
