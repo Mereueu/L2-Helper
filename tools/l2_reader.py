@@ -160,6 +160,8 @@ class Reader:
         self.pos_off = None  # character + this = position (3 floats)
         self.pos_confirmed = None  # GetLocation read the position at the same offset
         self.func_va = {}  # name -> address of each looked-up export
+        self.target_off = None  # controller + this = SelectedActor (the combat target); None if not found
+        self._export_table = []  # (name, rva) from the file, for optional lookups
 
     # -- open / close
     def __enter__(self):
@@ -296,6 +298,7 @@ class Reader:
             pe.close()
         if not table:
             raise ReaderError(f"{os.path.basename(path)} has no named exports")
+        self._export_table = table
         out = {}
         for key, needles in EXPORTS.items():
             hits = [(nm, rva) for nm, rva in table if all(n in nm for n in needles)]
@@ -457,7 +460,38 @@ class Reader:
         """Steps 3-6: prepare, then derive the offsets. Call once after open()."""
         self.prepare()
         self.derive()
+        try:
+            self._derive_target()  # optional: the combat target - position still works without it
+        except Exception:
+            self.target_off = None
         return self
+
+    def _derive_target(self):
+        """The field offset of the combat target (SelectedActor) on the player
+        controller, read out of AController::GetSelectedActor's code (a single
+        `mov eax, [ecx + off]`). Leaves target_off None if the export isn't there."""
+        import capstone
+        hits = [(nm, rva) for nm, rva in self._export_table if "GetSelectedActor" in nm]
+        if not hits:
+            return
+        hits.sort(key=lambda h: len(h[0]))
+        va = self.engine_base + hits[0][1]
+        code = self.read(va, 0x60)
+        if not code:
+            return
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32 if self.mode32 else capstone.CS_MODE_64)
+        md.detail = True
+        X = capstone.x86
+        this_reg = X.X86_REG_ECX if self.mode32 else X.X86_REG_RCX
+        for ins in md.disasm(code, va):
+            if ins.id in (X.X86_INS_RET, X.X86_INS_RETF):
+                break
+            if ins.id == X.X86_INS_MOV and len(ins.operands) == 2:
+                dst, src = ins.operands
+                if dst.type == X.X86_OP_REG and src.type == X.X86_OP_MEM \
+                        and src.mem.base == this_reg and (src.mem.disp & 0xFFFFFFFF) > 0x40:
+                    self.target_off = src.mem.disp & 0xFFFFFFFF
+                    return
 
     def character(self):
         """Walk GEngine -> character afresh and return the character object's
@@ -478,6 +512,31 @@ class Reader:
         if not b:
             return None
         return struct.unpack("<fff", b)
+
+    def controller(self):
+        """The player controller's address: the GEngine->character path stops
+        one step short of the pawn (the last offset is the controller's Pawn
+        field), so the controller is the chain without that last step."""
+        p = self.read_ptr(self.gengine_va)
+        for off in self.chain[:-1]:
+            if not p:
+                return None
+            p = self.read_ptr(p + off)
+        return p or None
+
+    def target(self):
+        """The address of the combat target (SelectedActor), or None if there's
+        no target (or the offset wasn't found)."""
+        if self.target_off is None:
+            return None
+        c = self.controller()
+        if not c:
+            return None
+        return self.read_ptr(c + self.target_off) or None
+
+    def has_target(self):
+        """True if a combat target is selected right now."""
+        return self.target() is not None
 
 
 def setup(name=None, pid=None):

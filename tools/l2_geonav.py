@@ -63,6 +63,20 @@ Z_JUMP = 300  # world units: a /loc height this far off the last one is taken fo
 LOOK_AHEAD = 160  # world units: steer at the path point this far ahead
 ARRIVED = 150  # world units from the goal: there (closer, the direction to it flips about)
 SPOT_NEAR = 250  # world units from a saved spot: near enough, on to the next one
+PATH_ARRIVE = 90  # world units: how near a recorded-path breadcrumb counts as reached (tighter than a spot)
+PATH_RECORD_GAP = 120  # world units between breadcrumbs while recording a path
+PATH_RECORD_TURN = 25  # degrees of heading change that also drops a breadcrumb (so corners stay sharp)
+PATH_RECORD_MIN = 32  # world units: the least move a corner breadcrumb needs
+PATH_RECORD_DT = 0.15  # seconds between position samples while recording
+# Keyboard-only steering: W/A/S/D move the character in eight directions 45
+# degrees apart, relative to where the camera faces (measured offsets from W:
+# 0, +/-45, +/-90, +/-135, 180; +left, -right). The mouse alone turns the
+# camera, so we never touch it - we learn the camera's world angle (cam0) from
+# our own motion and hold the key combo whose direction is nearest the heading
+# we want.
+WASD_COMBOS = [(0.0, ("W",)), (45.0, ("W", "A")), (90.0, ("A",)), (135.0, ("S", "A")),
+               (180.0, ("S",)), (-135.0, ("S", "D")), (-90.0, ("D",)), (-45.0, ("W", "D"))]
+WASD_LEARN_MOVE = 24  # world units moved before the observed heading is trusted to update cam0
 CLEARANCE = 5  # cells: keep this far from trees and walls where possible (the position runs on a guess between /locs)
 SLOPE_FREE = 8  # height change per cell (16 units) that costs nothing extra (~27 degrees)
 SLOPE_COST = 6  # extra cost of steeper ground, growing with the square of the slope
@@ -565,6 +579,113 @@ def _save_routes(routes):
         pass
 
 
+# -- recorded paths: a dense, ordered trail of (x, y, z) breadcrumbs the player
+# walked, saved by name and replayed by the walker (GeoWalker(path=...)).
+PATHS_DIR = os.path.join(os.path.dirname(G.GEO_DIR), "walk_paths")
+
+
+def _path_file(name):
+    safe = re.sub(r"[^\w .-]", "_", str(name)).strip() or "path"
+    return os.path.join(PATHS_DIR, safe + ".json")
+
+
+def list_paths():
+    """Names of the saved recorded paths, newest first."""
+    try:
+        files = [f for f in os.listdir(PATHS_DIR) if f.endswith(".json")]
+    except OSError:
+        return []
+    files.sort(key=lambda f: os.path.getmtime(os.path.join(PATHS_DIR, f)), reverse=True)
+    names = []
+    for f in files:
+        try:
+            with open(os.path.join(PATHS_DIR, f), encoding="utf-8") as fh:
+                names.append(json.load(fh).get("name") or os.path.splitext(f)[0])
+        except (OSError, ValueError, AttributeError):
+            names.append(os.path.splitext(f)[0])
+    return names
+
+
+def load_path(name):
+    """A saved path's (x, y, z) breadcrumbs, or None."""
+    try:
+        with open(_path_file(name), encoding="utf-8") as f:
+            pts = json.load(f).get("points")
+        return [tuple(p) for p in pts] if pts else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def save_path(name, points):
+    """Save a recorded path's breadcrumbs under name; returns the file path."""
+    os.makedirs(PATHS_DIR, exist_ok=True)
+    data = {"name": name, "recorded": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "points": [[round(p[0]), round(p[1]), round(p[2])] for p in points]}
+    target = _path_file(name)
+    tmp = target + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, target)
+    return target
+
+
+def delete_path(name):
+    try:
+        os.remove(_path_file(name))
+        return True
+    except OSError:
+        return False
+
+
+def record_path(game, stop, note=print, reader=None, esc_stops=False):
+    """Sample the character's position (straight from memory) while you walk,
+    dropping a breadcrumb every PATH_RECORD_GAP units, and at corners. Presses
+    no keys - you drive. Ends when `stop` is set (or Esc, if esc_stops).
+    Returns the trail as a list of [x, y, z]."""
+    own = reader is None
+    if reader is None:
+        try:
+            import l2_reader
+            reader = l2_reader.Reader(r._window_pid(game))
+            reader.open()
+            reader.setup()
+        except Exception as e:
+            note(f"can't record - the memory position reader is off: {e}")
+            return []
+    note(f"recording a path: walk it (a breadcrumb every {PATH_RECORD_GAP:.0f} units). Stop to finish.")
+    pts, last, last_head = [], None, None
+    try:
+        while not stop.is_set():
+            if esc_stops and user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
+                break
+            try:
+                loc = reader.location()
+            except Exception as e:
+                note(f"memory read failed while recording ({e}) - stopping")
+                break
+            if loc is not None:
+                x, y, zz = loc
+                if last is None:
+                    pts.append((x, y, zz))
+                    last = (x, y)
+                else:
+                    d = math.hypot(x - last[0], y - last[1])
+                    head = math.degrees(math.atan2(-(y - last[1]), x - last[0])) if d > 1 else last_head
+                    turned = (last_head is not None and head is not None
+                              and abs(M.angle_diff(head, last_head)) >= PATH_RECORD_TURN)
+                    if d >= PATH_RECORD_GAP or (turned and d >= PATH_RECORD_MIN):
+                        pts.append((x, y, zz))
+                        last, last_head = (x, y), head
+                        if len(pts) % 10 == 0:
+                            note(f"{len(pts)} breadcrumbs")
+            time.sleep(PATH_RECORD_DT)
+    finally:
+        if own:
+            reader.close()
+    note(f"recorded {len(pts)} breadcrumbs")
+    return [list(p) for p in pts]
+
+
 class GeoWalker:
     """Walks one character by the geodata until told to stop.
 
@@ -579,8 +700,10 @@ class GeoWalker:
     """
 
     def __init__(self, game, stop, busy=lambda: False, esc_stops=False, note=print,
-                 folder=None, goal=None, typing_lock=None, stops=None, loop=False,
-                 vitals=lambda: None, show_tip=lambda xy: None, dot=None, record=False, see=False):
+                 folder=None, goal=None, typing_lock=None, stops=None, loop=False, path=None,
+                 wasd=False, fight_pause=False, fighting=None,
+                 vitals=lambda: None, show_tip=lambda xy: None, dot=None,
+                 record=False, see=False):
         self.game, self.stop, self.busy = game, stop, busy
         self.record = record  # keep pictures + what we knew, for teaching l2_seeing
         self.rec = None
@@ -599,6 +722,31 @@ class GeoWalker:
         # Their heights, when saved with them: of floors stacked there, the one meant.
         self.stop_z = {tuple(s[:2]): s[2] for s in (stops or []) if len(s) > 2 and s[2] is not None}
         self.loop = loop
+        # A recorded path to walk: a dense, ordered trail of (x, y, z)
+        # breadcrumbs (l2_geonav.load_path). We follow it straight, breadcrumb
+        # to breadcrumb - no geodata planning (the trail is already walkable),
+        # a tighter arrival radius, and, looping an open trail, we ping-pong
+        # along it (there and back) so we never hop across to the start.
+        self.path_mode = bool(path)
+        self.arrive_near = PATH_ARRIVE if self.path_mode else SPOT_NEAR
+        if self.path_mode:
+            pts = [tuple(float(c) for c in p[:3]) for p in path]
+            if loop and len(pts) > 2 and math.dist(pts[0][:2], pts[-1][:2]) > 2 * SPOT_NEAR:
+                pts = pts + pts[-2:0:-1]  # open trail: there and back
+            self.stops = [(p[0], p[1]) for p in pts]
+            self.stop_z = {(p[0], p[1]): p[2] for p in pts}
+        # Keyboard-only steering (no mouse turns). cam0 is the world angle W
+        # walks (the camera's facing), learned from our own motion.
+        self.wasd = wasd
+        self.cam0 = None
+        self._wasd_keys = set()   # movement keys held right now
+        self._wasd_off = 0.0      # the held combo's offset from cam0 (degrees)
+        self._wasd_pos0 = None    # where the current combo started (to measure its real heading)
+        # Pause while a monster is being fought (Auto Hunt has a target), then
+        # carry on along the path. fighting(): a fallback "in a fight" check
+        # (e.g. the OCR'd target name) for when the memory reader isn't up.
+        self.fight_pause = fight_pause
+        self.fighting = fighting
         self.typing_lock = typing_lock
         self.held = set()
         self.camera = None  # map degrees the camera looks (= where W walks)
@@ -652,9 +800,22 @@ class GeoWalker:
         if self._empty >= DEAD_READINGS:
             raise Stop("the character died (HP empty)")
 
+    def _in_fight(self):
+        """A monster is being fought right now (Auto Hunt has a target): from
+        the memory reader when it's up, else the fallback check. Off unless
+        fight_pause is set."""
+        if not self.fight_pause:
+            return False
+        if self.reader is not None and getattr(self.reader, "target_off", None) is not None:
+            try:
+                return self.reader.has_target()
+            except Exception:
+                return False
+        return bool(self.fighting()) if self.fighting else False
+
     def can_act(self):
         """The game in front and nothing else going on (no fight, no typing)."""
-        return user32.GetForegroundWindow() == self.game and not self.busy()
+        return user32.GetForegroundWindow() == self.game and not self.busy() and not self._in_fight()
 
     def wait_until_free(self):
         """Hold still while there's a fight (or the game isn't in front);
@@ -662,7 +823,8 @@ class GeoWalker:
         if self.can_act():
             return False
         self.release_all()
-        waited_for = "fight" if self.busy() else "the game in front"
+        waited_for = ("the fight to end" if self._in_fight()
+                      else "the helper" if self.busy() else "the game in front")
         self.note(f"waiting for {waited_for}...")
         free_since = None
         while True:
@@ -950,6 +1112,9 @@ class GeoWalker:
             loc = self.read_loc()
             if loc is not None and loc[2] is not None:
                 if not os.path.exists(os.path.join(G.GEO_DIR, "%d_%d.l2j" % G.region_of(*loc[:2]))):
+                    if self.path_mode:
+                        self.note(f"at {loc}: no geodata here - following the recorded path without the wall sensor")
+                        return loc
                     self.note(f"at {loc}: no geodata for region {G.region_of(*loc[:2])} - can't walk here")
                     return None
                 return loc
@@ -982,6 +1147,8 @@ class GeoWalker:
         def route_to(dest):
             """Waypoints to dest: just dest when it's near, else a route over
             the geodata (l2_route) cut into waypoints. None: no way there."""
+            if self.path_mode:
+                return [tuple(dest)]  # a recorded trail: a straight hop to the next breadcrumb
             # Not too far: finely, at our own height - l2_route sees only a
             # region's main ground (wrong underground, e.g. Imperial Tomb).
             if math.dist(pos, dest) <= FINE_ROUTE:
@@ -1147,6 +1314,17 @@ class GeoWalker:
                 path, walk_since, odo_mark, odo_pos = None, None, None, None
                 continue
             now = time.monotonic()
+            # A recorded trail: the memory reader gives our exact spot for free,
+            # so take it every step - breadcrumbs are close together and must
+            # not be advanced on dead-reckoning drift. (/loc still runs on its
+            # schedule below for speed, heading and the odometer.)
+            if self.path_mode and self.reader is not None:
+                try:
+                    mloc = self.reader.location()
+                except Exception:
+                    mloc = None
+                if mloc is not None:
+                    pos[0], pos[1], z = float(mloc[0]), float(mloc[1]), float(mloc[2])
             # Walking on a guess for too long (/loc not read, or not believed).
             if "W" in self.held and now - good_t > LOC_LOST + (ODO_LOC_EVERY if scale_now() else 0):
                 if not reread(f"no /loc for {now - good_t:.0f} s"):
@@ -1165,7 +1343,12 @@ class GeoWalker:
                         route.pop(0)
                     goal = route[0]
                 there = heights.get(tuple(goal))
-                path = self.geo.plan(pos, goal, z if there is None or z is None else (z + there) / 2)
+                # A recorded trail: trust it - walk straight to the next
+                # breadcrumb, no geodata planning (so it works where the
+                # geodata is thin, e.g. inside Replica); the wall sensor and
+                # bump recovery still catch any surprise.
+                path = [tuple(goal)] if self.path_mode else \
+                    self.geo.plan(pos, goal, z if there is None or z is None else (z + there) / 2)
                 if not path:
                     if route and len(route) > 1:
                         self.note(f"no path to waypoint {goal[0]:.0f},{goal[1]:.0f} - the next one")
@@ -1222,10 +1405,10 @@ class GeoWalker:
                         pass  # only a picture (e.g. a path over a region border)
             # A spot needn't be met exactly: near it (on its floor) is there.
             spot = self.stops[stop_i] if self.stops else None
-            if spot and math.dist(pos, spot) < SPOT_NEAR and (
+            if spot and math.dist(pos, spot) < self.arrive_near and (
                     z is None or spot not in self.stop_z or abs(z - self.stop_z[spot]) <= G.GOAL_Z_NEAR):
                 goal, route = spot, []
-            if math.dist(pos, goal) < ARRIVED or goal == spot and math.dist(pos, goal) < SPOT_NEAR:
+            if math.dist(pos, goal) < ARRIVED or goal == spot and math.dist(pos, goal) < self.arrive_near:
                 self.note(f"arrived at {goal[0]:.0f},{goal[1]:.0f}")
                 self.reached += 1
                 visited.append(tuple(goal))
@@ -1240,7 +1423,7 @@ class GeoWalker:
                     # a whole round of those without walking - nothing to patrol.
                     instant = instant + 1 if math.dist(pos, self.stops[stop_i]) < SPOT_NEAR and time.monotonic() - arrived_t < 1.0 else 0
                     arrived_t = time.monotonic()
-                    if instant >= len(self.stops):
+                    if instant >= len(self.stops) and not self.path_mode:
                         self.release_all()
                         self.note(f"the spots are all within {SPOT_NEAR} units of each other - save them"
                                   " further apart (stopping)")
@@ -1274,7 +1457,7 @@ class GeoWalker:
             # Off the path (a wall between us and it): a new one from here. (Not
             # for its first point next to us - the open cell it starts from,
             # when we stand on a wall's edge - nor again until we've moved.)
-            if math.dist(pos, path[0]) > OPEN_NEAR * G.CELL + 4 and not in_sight(path[0]) \
+            if not self.path_mode and math.dist(pos, path[0]) > OPEN_NEAR * G.CELL + 4 and not in_sight(path[0]) \
                     and now - replanned_t > REPLAN_EVERY \
                     and (replanned_at is None or math.dist(pos, replanned_at) > 48):
                 replanned_t, replanned_at = now, tuple(pos)
@@ -1287,7 +1470,8 @@ class GeoWalker:
             if not compass_ok and now >= compass_retry:
                 compass_ok, prev_seen, compass_bad, compass_hist = True, None, 0, []
             # (Read even when the cone isn't trusted: the minimap's odometer.)
-            seen = self.read_compass(None if prev_seen is None else (prev_seen + self.turned) % 360)
+            seen = None if self.wasd else \
+                self.read_compass(None if prev_seen is None else (prev_seen + self.turned) % 360)
             if not compass_ok:
                 seen = None
             if seen is not None and prev_seen is not None:
@@ -1339,25 +1523,55 @@ class GeoWalker:
                         self.note(f"the model sees something near ahead - steering at {aside:.0f} (wanted {want:.0f})")
                 if now < dodge_until:
                     want = dodge_at
-            err = M.angle_diff(want, self.camera)
-            if seen is not None:
-                steer_err = err  # measured, not guessed: no smoothing needed
+            if self.wasd:
+                # Keyboard-only: learn cam0 from the motion the current combo
+                # made, then hold the combo whose direction is nearest `want`.
+                if self._wasd_keys and self._wasd_pos0 is not None \
+                        and math.dist(pos, self._wasd_pos0) >= WASD_LEARN_MOVE:
+                    mh = math.degrees(math.atan2(-(pos[1] - self._wasd_pos0[1]),
+                                                 pos[0] - self._wasd_pos0[0])) % 360
+                    obs = (mh - self._wasd_off) % 360
+                    self.cam0 = obs if self.cam0 is None else (self.cam0 + 0.5 * M.angle_diff(obs, self.cam0)) % 360
+                    self.camera = mh  # our real direction of travel, for the wall sensor and the log
+                    self._wasd_pos0 = list(pos)  # measure the next stretch afresh
+                if sensed_t is not None:
+                    off, keys = 0.0, set()  # a wall sensed ahead: hold still
+                elif self.cam0 is None:
+                    off, keys = 0.0, {"W"}  # go forward once to learn cam0
+                else:
+                    off, combo = min(WASD_COMBOS,
+                                     key=lambda c: abs(M.angle_diff(c[0], M.angle_diff(want, self.cam0))))
+                    keys = set(combo)
+                for k in ("W", "A", "S", "D"):
+                    if (k in keys) != (k in self.held):
+                        self.key(k, k in keys)
+                if keys != self._wasd_keys:
+                    self._wasd_keys, self._wasd_off = keys, off
+                    self._wasd_pos0 = list(pos) if keys else None
+                if keys and walk_since is None:
+                    walk_since = now
+                elif not keys:
+                    walk_since = None
             else:
-                steer_err = (1 - STEER_SMOOTH) * steer_err + STEER_SMOOTH * err
-            walk = abs(steer_err) < (WALK_TURN_TIGHT if tight else WALK_TURN) \
-                and sensed_t is None  # (not into a wall sensed ahead)
-            if walk and "W" not in self.held:
-                self.key("W", True)
-                walk_since = walk_since or now
-            elif not walk and "W" in self.held:
-                self.key("W", False)
-            # (Steering by the cone: let the last turn land first - the game's
-            # camera finishes it a moment later, and turning again on a
-            # reading from before that overshoots.)
-            if abs(steer_err) > 3 and (seen is None or now - turned_at >= TURN_SETTLE):
-                gain, most = (COMPASS_GAIN, COMPASS_TURN_MAX) if seen is not None else (TURN_GAIN, TURN_MAX)
-                self.turn(float(np.clip(steer_err * gain * PER_DEG, -most, most)))
-                turned_at = time.monotonic()
+                err = M.angle_diff(want, self.camera)
+                if seen is not None:
+                    steer_err = err  # measured, not guessed: no smoothing needed
+                else:
+                    steer_err = (1 - STEER_SMOOTH) * steer_err + STEER_SMOOTH * err
+                walk = abs(steer_err) < (WALK_TURN_TIGHT if tight else WALK_TURN) \
+                    and sensed_t is None  # (not into a wall sensed ahead)
+                if walk and "W" not in self.held:
+                    self.key("W", True)
+                    walk_since = walk_since or now
+                elif not walk and "W" in self.held:
+                    self.key("W", False)
+                # (Steering by the cone: let the last turn land first - the game's
+                # camera finishes it a moment later, and turning again on a
+                # reading from before that overshoots.)
+                if abs(steer_err) > 3 and (seen is None or now - turned_at >= TURN_SETTLE):
+                    gain, most = (COMPASS_GAIN, COMPASS_TURN_MAX) if seen is not None else (TURN_GAIN, TURN_MAX)
+                    self.turn(float(np.clip(steer_err * gain * PER_DEG, -most, most)))
+                    turned_at = time.monotonic()
             time.sleep(0.12)
             dt = time.monotonic() - now
             # Run the position on between /locs: by what the minimap slid (once
@@ -1427,9 +1641,14 @@ class GeoWalker:
                         + [S._free_along(self.geo, pos[0], pos[1], z, self.camera + side, SENSE_SIDE[1] + 8,
                                          entry=False) * SENSE_STOP / SENSE_SIDE[1]
                            for side in (-SENSE_SIDE[0], SENSE_SIDE[0])]) \
-                if z is not None and now >= sense_off_until else None
+                if z is not None and now >= sense_off_until and not self.path_mode else None
             if ahead is not None and ahead < SENSE_STOP:
-                if "W" in self.held:
+                if self.wasd:
+                    for k in ("W", "A", "S", "D"):
+                        if k in self.held:
+                            self.key(k, False)
+                    self._wasd_keys = set()
+                elif "W" in self.held:
                     self.key("W", False)
                 if sensed_t is None:
                     sensed_t = now
@@ -1556,8 +1775,63 @@ class GeoWalker:
                           + (f"  odometer {scale:.1f}/px, off {odo_err} at the last /locs" if scale else ""))
 
 
+def _cli_record(args):
+    """record <character> [path name]: drop breadcrumbs as you walk, Esc to finish."""
+    import threading
+    name = args[0] if args else "Tatae"
+    path_name = args[1] if len(args) > 1 else time.strftime("path_%H%M%S")
+    game = find_game(name)
+    if not game:
+        print(f"no open game window is known as {name}")
+        return
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        print("not running as administrator - can't read the game's memory.")
+        return
+    stop = threading.Event()
+    print(f"recording path '{path_name}' for {name} - walk it, press Esc in the game to finish.")
+    pts = record_path(game, stop, esc_stops=True)
+    if pts:
+        print(f"saved {len(pts)} breadcrumbs to {save_path(path_name, pts)}")
+    else:
+        print("nothing recorded")
+
+
+def _cli_walk(args):
+    """walk <character> <path name> [minutes] [wasd]: walk a saved path, looping.
+    Add 'wasd' to steer with the keyboard only (no mouse turns)."""
+    import threading
+    wasd = "wasd" in args
+    args = [a for a in args if a != "wasd"]
+    name = args[0] if args else "Tatae"
+    path_name = args[1] if len(args) > 1 else None
+    minutes = float(args[2]) if len(args) > 2 else 30.0
+    pts = load_path(path_name) if path_name else None
+    if not pts:
+        print(f"no saved path '{path_name}' (have: {', '.join(list_paths()) or 'none'})")
+        return
+    game = find_game(name)
+    if not game:
+        print(f"no open game window is known as {name}")
+        return
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        print("not running as administrator - the game would ignore the keys.")
+        return
+    r.switch_to_game(game)
+    time.sleep(0.8)
+    stop = threading.Event()
+    threading.Timer(minutes * 60, stop.set).start()
+    print(f"walking path '{path_name}' ({len(pts)} breadcrumbs) for up to {minutes:g} min"
+          f"{' - WASD steering' if wasd else ''} - Esc to stop.")
+    GeoWalker(game, stop, esc_stops=True, note=print, path=pts, loop=True, wasd=wasd).run()
+    stop.set()
+
+
 def main():
     import threading
+    if sys.argv[1:2] == ["record"]:
+        return _cli_record(sys.argv[2:])
+    if sys.argv[1:2] == ["walk"]:
+        return _cli_walk(sys.argv[2:])
     name = sys.argv[1] if len(sys.argv) > 1 else "Tatae"
     minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 10.0
     goal = tuple(float(v) for v in sys.argv[3].split(",")) if len(sys.argv) > 3 else None
