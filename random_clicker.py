@@ -2519,7 +2519,7 @@ def geowalk_loop(stop_event):
             path=geowalk_path.get() if path_mode else None,
             zone_radius=geowalk_zone_radius.get() if zone_mode else None,
             wanted_types=wanted_types,
-            wasd=zone_mode or (path_mode and wasd_steer.is_set()),  # hunt zone always steers with WASD
+            wasd=zone_mode or patrolling or (path_mode and wasd_steer.is_set()),  # zone & patrol always WASD
             fight_pause=pause_for_fights.is_set(), fighting=lambda: bool(current_target.get()),
             loop=patrolling or path_mode, vitals=vitals.get, record=not path_mode, see=not path_mode,
             show_tip=lambda xy: minimap_dot.set((xy[0], xy[1], time.monotonic())))
@@ -3568,9 +3568,25 @@ class SpotsWindow:
 
         def work():
             try:
-                loc = _import_geonav().read_location_now(game, typing_lock=_typing_lock)
+                loc = None
+                try:  # straight from memory - instant, no /loc, works in Replica
+                    import l2_reader
+                    rd = l2_reader.Reader(_window_pid(game))
+                    rd.open()
+                    rd.setup()
+                    try:
+                        p = rd.location()
+                    finally:
+                        rd.close()
+                    if p is not None:
+                        loc = (int(round(p[0])), int(round(p[1])), int(round(p[2])), None)
+                except Exception as e:
+                    loc = None
+                    print(f"SPOTS: memory read unavailable ({e}) - trying /loc")
+                if loc is None:  # fall back to typing /loc (also gets the place name)
+                    loc = _import_geonav().read_location_now(game, typing_lock=_typing_lock)
                 if loc is None:
-                    print("SPOTS: couldn't read /loc - is the system-message window showing?")
+                    print("SPOTS: couldn't read position (memory needs admin; /loc needs the system window).")
                     return
                 x, y, z, name = loc
                 spots = list(walk_spots.get())
