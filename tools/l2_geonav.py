@@ -77,6 +77,8 @@ PATH_RECORD_DT = 0.15  # seconds between position samples while recording
 WASD_COMBOS = [(0.0, ("W",)), (45.0, ("W", "A")), (90.0, ("A",)), (135.0, ("S", "A")),
                (180.0, ("S",)), (-135.0, ("S", "D")), (-90.0, ("D",)), (-45.0, ("W", "D"))]
 WASD_LEARN_MOVE = 24  # world units moved before the observed heading is trusted to update cam0
+HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
+HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
 CLEARANCE = 5  # cells: keep this far from trees and walls where possible (the position runs on a guess between /locs)
 SLOPE_FREE = 8  # height change per cell (16 units) that costs nothing extra (~27 degrees)
 SLOPE_COST = 6  # extra cost of steeper ground, growing with the square of the slope
@@ -551,6 +553,35 @@ class GeoMap:
             return x, y
         return None
 
+    def zone_goal(self, center, radius, here, z, visited):
+        """A walkable point inside the circle (center, radius) to roam to -
+        uniformly within the disk, so the character wanders the zone but never
+        crosses the edge. Spread from the last few spots it went to; the circle
+        is convex, so walking to an inside point from inside never leaves it
+        (and from outside, after a fight dragged us out, heads back in).
+        Falls back to the centre when nothing walkable is found."""
+        reg = self.region(*center)
+        for _ in range(300):
+            a = random.uniform(0, 2 * math.pi)
+            d = radius * math.sqrt(random.uniform(0, 1))  # uniform over the disk
+            x, y = center[0] + math.cos(a) * d, center[1] + math.sin(a) * d
+            if G.region_of(x, y) != G.region_of(*center):
+                continue
+            cx, cy = reg.cell_of(x, y)
+            if not (5 <= cx < G.REGION_CELLS - 5 and 5 <= cy < G.REGION_CELLS - 5):
+                continue
+            h, n = reg.layer_at(cx, cy, z)
+            if n != 15 or abs(h - z) > 600:
+                continue
+            if (reg.nswe[cx - 5:cx + 6, cy - 5:cy + 6] != 15).any():
+                continue  # not right next to a tree or wall
+            if math.dist((x, y), here) < min(250.0, radius * 0.4):
+                continue  # actually move somewhere
+            if any(math.hypot(x - vx, y - vy) < 300 for vx, vy in visited[-8:]):
+                continue
+            return x, y
+        return tuple(center[:2])  # nothing found: head to the middle
+
 
 ROUTES_PATH = os.path.join(os.path.dirname(G.GEO_DIR), "learned_routes.json")
 ROUTE_NEAR = 1500  # world units: a route planned from this near (to the same spot) is used again
@@ -701,8 +732,8 @@ class GeoWalker:
 
     def __init__(self, game, stop, busy=lambda: False, esc_stops=False, note=print,
                  folder=None, goal=None, typing_lock=None, stops=None, loop=False, path=None,
-                 wasd=False, fight_pause=False, fighting=None,
-                 vitals=lambda: None, show_tip=lambda xy: None, dot=None,
+                 wasd=False, fight_pause=False, fighting=None, zone_center=None, zone_radius=None,
+                 wanted_types=None, vitals=lambda: None, show_tip=lambda xy: None, dot=None,
                  record=False, see=False):
         self.game, self.stop, self.busy = game, stop, busy
         self.record = record  # keep pictures + what we knew, for teaching l2_seeing
@@ -747,6 +778,17 @@ class GeoWalker:
         # (e.g. the OCR'd target name) for when the memory reader isn't up.
         self.fight_pause = fight_pause
         self.fighting = fighting
+        # Hunt zone: roam only inside this circle (centre captured at the start
+        # if not given). Random walkable goals within the radius keep it there.
+        self.zone_mode = zone_radius is not None
+        self.zone_center = tuple(zone_center[:2]) if zone_center else None
+        self.zone_radius = zone_radius
+        # Monster type ids to go for (empty = roam to any). A shared set, so the
+        # helper's "Add target" updates it live.
+        self.wanted_types = wanted_types if wanted_types is not None else set()
+        self._diverting = False     # on a path, currently heading to a wanted monster
+        self._divert_goal = None    # that monster's position
+        self._wanted_t = 0.0        # when we last scanned for wanted monsters
         self.typing_lock = typing_lock
         self.held = set()
         self.camera = None  # map degrees the camera looks (= where W walks)
@@ -1103,6 +1145,17 @@ class GeoWalker:
         """Is there a spot after spot i (round and round: always)?"""
         return self.loop or i + 1 < len(self.stops)
 
+    def _wanted_near(self, pos):
+        """Position of the nearest wanted monster within HUNT_DETOUR of pos, or
+        None (used to divert off a path to a monster, then carry on)."""
+        if not (self.wanted_types and self.reader is not None):
+            return None
+        try:
+            near = self.reader.nearby(origin=tuple(pos[:2]), radius=HUNT_DETOUR, types=self.wanted_types)
+        except Exception:
+            return None
+        return tuple(near[0][1]["pos"][:2]) if near else None
+
     def _start_here(self):
         """Read /loc until it works. Returns (x, y, z), or None if there's no
         geodata for this place."""
@@ -1131,6 +1184,11 @@ class GeoWalker:
         jumps = []  # far-off /loc readings (spot, time) waiting to be confirmed
         good_t = last_loc_t  # when the last believed /loc was read
         self.note(f"start at {loc} (region {G.region_of(*loc[:2])})")
+        if self.zone_mode and self.zone_center is None:
+            self.zone_center = (float(loc[0]), float(loc[1]))
+        if self.zone_mode:
+            self.note(f"hunt zone: roaming within {self.zone_radius:.0f} units of "
+                      f"{self.zone_center[0]:.0f},{self.zone_center[1]:.0f}")
         self.camera = self.read_compass()
         compass_t = time.monotonic() if self.camera is not None else -100.0
         if self.camera is None:
@@ -1325,13 +1383,42 @@ class GeoWalker:
                     mloc = None
                 if mloc is not None:
                     pos[0], pos[1], z = float(mloc[0]), float(mloc[1]), float(mloc[2])
+            # On a path with a wanted list: divert to the nearest wanted monster
+            # near us, let Auto Hunt kill it, then carry on along the breadcrumbs.
+            if (self.path_mode and self.wanted_types and self.reader is not None
+                    and now - self._wanted_t > HUNT_CHECK):
+                self._wanted_t = now
+                mob = self._wanted_near(pos)
+                if mob:
+                    self._diverting, self._divert_goal = True, mob
+                    goal, path = mob, [tuple(mob)]
+                elif self._diverting:
+                    self._diverting, self._divert_goal = False, None
+                    goal, path = (route[0] if route else goal), None
             # Walking on a guess for too long (/loc not read, or not believed).
             if "W" in self.held and now - good_t > LOC_LOST + (ODO_LOC_EVERY if scale_now() else 0):
                 if not reread(f"no /loc for {now - good_t:.0f} s"):
                     return
                 continue
             if goal is None:
-                goal = self.geo.random_goal(pos, z, visited)
+                if self.zone_mode:
+                    # Prefer the nearest wanted monster in the zone; otherwise
+                    # roam to a random spot inside it (to find more as they wander in).
+                    goal = None
+                    if self.wanted_types and self.reader is not None:
+                        try:
+                            near = self.reader.nearby(origin=self.zone_center,
+                                                      radius=self.zone_radius, types=self.wanted_types)
+                        except Exception:
+                            near = []
+                        if near:
+                            goal = tuple(near[0][1]["pos"][:2])
+                            self.note(f"heading to a wanted monster (type {near[0][1]['type']}) "
+                                      f"{near[0][0]:.0f} units off")
+                    if goal is None:
+                        goal = self.geo.zone_goal(self.zone_center, self.zone_radius, pos, z, visited)
+                else:
+                    goal = self.geo.random_goal(pos, z, visited)
                 path = None
                 if goal is None:
                     self.note("no new place to explore here - stopping")
@@ -1405,10 +1492,11 @@ class GeoWalker:
                         pass  # only a picture (e.g. a path over a region border)
             # A spot needn't be met exactly: near it (on its floor) is there.
             spot = self.stops[stop_i] if self.stops else None
-            if spot and math.dist(pos, spot) < self.arrive_near and (
+            if spot and not self._diverting and math.dist(pos, spot) < self.arrive_near and (
                     z is None or spot not in self.stop_z or abs(z - self.stop_z[spot]) <= G.GOAL_Z_NEAR):
                 goal, route = spot, []
-            if math.dist(pos, goal) < ARRIVED or goal == spot and math.dist(pos, goal) < self.arrive_near:
+            if not self._diverting and (math.dist(pos, goal) < ARRIVED
+                                        or goal == spot and math.dist(pos, goal) < self.arrive_near):
                 self.note(f"arrived at {goal[0]:.0f},{goal[1]:.0f}")
                 self.reached += 1
                 visited.append(tuple(goal))
