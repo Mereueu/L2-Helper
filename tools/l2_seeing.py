@@ -18,10 +18,12 @@ it's free to walk in each direction ahead - the idea of comma.ai's openpilot
     py -3.14 l2_seeing.py label   [drive folder ...]   labels for recorded walks
     py -3.14 l2_seeing.py train                        train on all labelled walks
 """
+import io
 import json
 import math
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -30,7 +32,7 @@ import numpy as np
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))) if getattr(sys, "frozen", False) \
+ROOT = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) \
     else os.path.dirname(HERE)
 DRIVE_DIR = os.path.join(ROOT, "Capture", "drive")
 MODEL_PATH = os.path.join(ROOT, "seeing_model.pt")
@@ -317,6 +319,74 @@ class FreeSpace:
         with self.feats.torch.no_grad():
             p = self.head(self.feats([image]))[0].cpu().numpy()
         return {r: float(v) * self.ray_max for r, v in zip(self.rays, p)}
+
+
+def _sight_command():
+    """How to start the model's process (L2 Helper.exe has no PyTorch: L2 Trainer.exe does)."""
+    if getattr(sys, "frozen", False):
+        return [os.path.join(ROOT, "L2 Trainer.exe"), "--serve"]
+    return [sys.executable, os.path.join(HERE, "l2_train.py"), "--serve"]
+
+
+class ModelSight:
+    """The trained model for the walker, in a process of its own. look() never
+    waits: of the pictures shown meanwhile the newest goes next; seen() is the
+    newest answer. If it can't run, the note says so and seen() stays None."""
+
+    def __init__(self, note=print):
+        self.note = note
+        self.proc = None
+        self.answer = None  # ({ray: free units}, camera, when the picture was taken)
+        self.picture = None
+        self.lock = threading.Lock()
+        self.new = threading.Event()
+        try:
+            self.proc = subprocess.Popen(_sight_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, text=False,
+                                         creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError as e:
+            note(f"the trained model can't run ({e}) - walking without it")
+            return
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self):
+        try:
+            if self.proc.stdout.readline().strip() != b"READY":
+                raise OSError("it stopped while loading")
+            self.note("the trained model is looking ahead")
+            while True:
+                self.new.wait()
+                self.new.clear()
+                with self.lock:
+                    image, camera, t = self.picture
+                data = io.BytesIO()
+                image.convert("RGB").save(data, "JPEG", quality=90)
+                self.proc.stdin.write(len(data.getvalue()).to_bytes(4, "little") + data.getvalue())
+                self.proc.stdin.flush()
+                free = json.loads(self.proc.stdout.readline())
+                self.answer = (dict(zip(RAYS, free)), camera, t)
+        except (OSError, ValueError) as e:
+            self.answer = None
+            self.note(f"the trained model stopped ({e}) - walking without it")
+
+    def look(self, image, camera):
+        with self.lock:
+            self.picture = (image, camera, time.monotonic())
+        self.new.set()
+
+    def seen(self, fresh):
+        """({ray: free units}, camera then), if from a picture at most fresh seconds old."""
+        a = self.answer
+        return a[:2] if a is not None and time.monotonic() - a[2] <= fresh else None
+
+    def close(self):
+        if self.proc is not None:
+            self.note = lambda text: None
+            try:
+                self.proc.stdin.close()  # (it ends when its input does)
+                self.proc.wait(5)
+            except (OSError, subprocess.TimeoutExpired):
+                self.proc.kill()
 
 
 MANUAL_LOC_EVERY = 3.0  # seconds between /loc readings while you walk yourself

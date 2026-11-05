@@ -157,6 +157,11 @@ SPAM_KEYS = "1234567890"
 SPAM_INTERVAL_SECONDS = 0.05  # 20 keys a second (0.2 ms flooded the game)
 SPAM_SETTINGS_PATH = os.path.join(SCRIPT_DIR, "spam_settings.json")
 SPAM_MIN_INTERVAL_MS, SPAM_MAX_INTERVAL_MS = 10, 5000  # what SPAMEDIT accepts
+MIRROR_SETTINGS_PATH = os.path.join(SCRIPT_DIR, "mirror_settings.json")
+MIRROR_KEYS = "1234567890 Z F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12"  # copied unless changed in MIRROREDIT
+MIRROR_LOOK_SECONDS = 0.005  # how often the keys are looked at
+MIRROR_RESS_GAP_SECONDS = 8  # the healer's cast: no next resurrection before this long
+MODIFIER_KEYS = (0x10, 0x11, 0x12, 0x5B, 0x5C)  # Shift, Ctrl, Alt, the Windows keys
 
 # MULTIBAR overlay button: opens a sidebar at the right edge of the screen
 # with a live preview of every game window; click one to switch to it.
@@ -184,6 +189,8 @@ PARTY_ANCHOR = ("start", "end")
 RESS_OCR_SCALE = 2
 RESS_CHECK_SECONDS = 1.0
 RESS_AFTER_CLICK_SECONDS = 1.0  # wait after clicking OK before looking again
+RESS_AUTO_HUNT_SECONDS = 2.0  # A. RESS: after OK on a resurrection, Z (Auto Hunt) this much later
+RESS_BACKGROUND_RETRY_SECONDS = 5.0  # OK in a background game didn't work: next try this much later
 
 # RETALIATE overlay button: while on, watches for the pink "you're being
 # attacked" icon; when it appears: click it a few times, hold left Ctrl and
@@ -540,7 +547,8 @@ scan_window_open = threading.Event()  # set while the SCAN SHOPS window is open
 def overlay_input_open():
     """True while an overlay window you can type into is open, so hotkeys
     and key spam must not fire."""
-    return names_editor_open.is_set() or scan_window_open.is_set() or spam_editor_open.is_set()
+    return (names_editor_open.is_set() or scan_window_open.is_set() or spam_editor_open.is_set()
+            or mirror_editor_open.is_set())
 
 
 def load_names(path, slots):
@@ -1404,6 +1412,84 @@ def spam():
               f"every {settings['interval_ms']} ms.")
 
 
+mirror_on = threading.Event()  # set while MIRROR is turned on
+mirror_window = LatestValue()  # the main game: keys pressed in it are copied
+mirror_editor_open = threading.Event()  # set while the MIRROREDIT window is open
+
+
+def load_mirror_settings():
+    """{"keys": "1 2 F1", "windows": {character name: {"on": copy to it?, "skip": "Z"}},
+    "healer": character name or "", "ress_key": "F1" or ""} (set in MIRROREDIT)."""
+    settings = {"keys": MIRROR_KEYS, "windows": {}, "healer": "", "ress_key": ""}
+    try:
+        with open(MIRROR_SETTINGS_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        settings["keys"] = str(saved.get("keys", MIRROR_KEYS))
+        settings["healer"] = str(saved.get("healer", ""))
+        settings["ress_key"] = str(saved.get("ress_key", ""))
+        windows = saved.get("windows", {})
+        if isinstance(windows, dict):
+            settings["windows"] = {str(name): {"on": bool(w.get("on")), "skip": str(w.get("skip", ""))}
+                                   for name, w in windows.items() if isinstance(w, dict)}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        print(f"MIRROREDIT: could not read {MIRROR_SETTINGS_PATH} ({e}) - using the defaults.")
+    return settings
+
+
+def save_mirror_settings(settings):
+    temp_path = MIRROR_SETTINGS_PATH + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=1)
+    os.replace(temp_path, MIRROR_SETTINGS_PATH)
+
+
+mirror_settings = LatestValue()
+mirror_settings.set(load_mirror_settings())
+
+
+def mirror_followers(main):
+    """The open games ticked in MIRROREDIT, other than the main one."""
+    windows = mirror_settings.get()["windows"]
+    return [hwnd for hwnd in game_windows()
+            if hwnd != main and windows.get(character_names.get(hwnd) or "", {}).get("on")]
+
+
+def mirror_skip_keys(hwnd):
+    """The keys this character doesn't copy (e.g. Z on a healer)."""
+    entry = mirror_settings.get()["windows"].get(character_names.get(hwnd) or "", {})
+    return set(parse_key_list(entry.get("skip", ""))[0])
+
+
+def mirror():
+    """MIRROR: turn copying keys from the game in front on or off."""
+    if mirror_on.is_set():
+        mirror_on.clear()
+        print("MIRROR: off.")
+        return
+    main = game_hwnd()
+    if main not in game_windows():
+        print("MIRROR: no game in front - not turned on.")
+        return
+    mirror_window.set(main)
+    mirror_on.set()
+    names = [character_names.get(h) for h in mirror_followers(main)]
+    print(f"MIRROR: on - copying from {character_names.get(main) or 'this game'} "
+          f"to {', '.join(names) or 'nobody yet'}.")
+
+
+def spam_keys_in(hwnd):
+    """The keys Spam is pressing by itself in this window: those aren't yours to copy."""
+    if not spam_on.is_set():
+        return set()
+    settings = spam_settings.get()
+    if hwnd == spam_window.get():
+        return {vk for vk in map(spam_key_vk, settings["keys"]) if vk is not None}
+    entry = settings["windows"].get(character_names.get(hwnd) or "")
+    return set(parse_key_list(entry["keys"])[0]) if entry and entry["on"] else set()
+
+
 autowalk_on = threading.Event()  # set while AUTOWALK is turned on
 autowalk_window = LatestValue()  # the window AUTOWALK walks in
 
@@ -1547,12 +1633,102 @@ def find_party_ok(lines, pixel):
     return find_dialog_ok(lines, pixel, _is_party_question)
 
 
+async def _dialog_ok_now(engine, area, anchor, window, find_ok):
+    """Where the OK of that dialog is in the window now, or None."""
+    x0, y0, w, h = game_region(area, anchor, window)
+    lines = await ocr_region(engine, x0, y0, w, h, RESS_OCR_SCALE)
+    _, _, bgra = capture_region(x0, y0, w, h)
+
+    def pixel(x, y):
+        if not (x0 <= x < x0 + w and y0 <= y < y0 + h):
+            return 0, 0, 0
+        i = ((y - y0) * w + (x - x0)) * 4
+        return bgra[i + 2], bgra[i + 1], bgra[i]
+
+    return find_ok(lines, pixel)
+
+
+async def _auto_hunt_after_ress(engine, front, stop_event):
+    """RESS_AUTO_HUNT_SECONDS after OK on a resurrection: press Z (Auto Hunt).
+    Z turns it on or off, so only if the offer is gone (the OK worked: it
+    isn't pressed again for the next try) and that game is still in front."""
+    await asyncio.to_thread(stop_event.wait, RESS_AUTO_HUNT_SECONDS)
+    if stop_event.is_set() or not ress_on.is_set():
+        return
+    if user32.GetForegroundWindow() != front:
+        print("A. RESS: another window in front - Z not pressed.")
+    elif await _dialog_ok_now(engine, RESS_REGION, RESS_ANCHOR, front, find_ress_ok):
+        print("A. RESS: the offer is still there - Z not pressed.")
+    else:
+        with _typing_lock:  # (not into the chat line while /loc is being typed)
+            send_inputs([key_event(PARTY_RESS_AUTO_HUNT_KEY), key_event(PARTY_RESS_AUTO_HUNT_KEY, up=True)])
+        print("A. RESS: pressed Z (Auto Hunt).")
+
+
+_ress_cant_see = set()  # background games A. RESS already said it can't see
+
+
+async def _background_ress_ok(engine, hwnd):
+    """Where the OK of a resurrection offer is in the picture of a game that
+    isn't in front (picture coordinates), or None. The same checks as in front."""
+    import numpy as np
+    picture = await asyncio.to_thread(window_picture, hwnd)
+    name = character_names.get(hwnd) or "a background game"
+    image = None
+    if picture:
+        width, height, bgra = picture
+        image = np.frombuffer(bgra, np.uint8).reshape(height, width, 4)
+    if image is None or image[..., :3].max() < 8:  # (an all black picture: nothing to read)
+        if hwnd not in _ress_cant_see:
+            _ress_cant_see.add(hwnd)
+            print(f"A. RESS: can't see {name} (minimized, or no picture from it) - "
+                  "its offers wait until it's in front.")
+        return None
+    _ress_cant_see.discard(hwnd)
+    gx, gy, _, _ = game_client_rect(hwnd)
+    x0, y0, w, h = game_region(RESS_REGION, RESS_ANCHOR, hwnd)
+    x0, y0 = x0 - gx, y0 - gy
+    s = RESS_OCR_SCALE
+    area = np.repeat(np.repeat(image[y0:y0 + h, x0:x0 + w], s, 0), s, 1)
+    lines = [(text, x0 + a // s, y0 + b // s, x0 + c // s, y0 + d // s)
+             for text, a, b, c, d in await ocr_boxes(engine, w * s, h * s, area.tobytes())]
+
+    def pixel(x, y):
+        if not (x0 <= x < x0 + w and y0 <= y < y0 + h):
+            return 0, 0, 0
+        return tuple(int(v) for v in image[y, x, 2::-1])
+
+    return find_ress_ok(lines, pixel)
+
+
+async def _accept_in_background(engine, hwnd, stop_event):
+    """A. RESS for a game that isn't in front: OK on an offer, then Z if the
+    offer went away. True if there was an offer."""
+    ok = await _background_ress_ok(engine, hwnd)
+    if not ok:
+        return False
+    name = character_names.get(hwnd) or "a background game"
+    print(f"A. RESS: resurrection offered to {name} - pressing OK in the background.")
+    await asyncio.to_thread(post_click, hwnd, *ok)
+    await asyncio.to_thread(stop_event.wait, RESS_AUTO_HUNT_SECONDS)
+    if stop_event.is_set() or not ress_on.is_set():
+        return True
+    if await _background_ress_ok(engine, hwnd):
+        print(f"A. RESS: the offer to {name} is still there - Z not pressed.")
+        return True
+    with _typing_lock:  # (not into the chat line while /loc is being typed)
+        post_keys([(hwnd, PARTY_RESS_AUTO_HUNT_KEY)])
+    print(f"A. RESS: {name} accepted - pressed Z (Auto Hunt).")
+    return True
+
+
 async def _ress_async(stop_event):
     try:
         engine = create_ocr_engine()
     except ImportError:
         print("A. RESS disabled: the OCR packages can't be loaded.")
         return
+    turn, retry_at = 0, {}  # whose turn among the background games; game -> next try
     watchers = [  # (toggle, its window, (area, anchor), finder, log name, what it accepts)
         (ress_on, ress_window, (RESS_REGION, RESS_ANCHOR), find_ress_ok,
          "A. RESS", "resurrection offered"),
@@ -1569,22 +1745,26 @@ async def _ress_async(stop_event):
             # turned on may be another program, or a game since closed).
             if front != window.get() and front not in game_windows():
                 continue
-            x0, y0, w, h = game_region(area, anchor, front)
-            lines = await ocr_region(engine, x0, y0, w, h, RESS_OCR_SCALE)
-            _, _, bgra = capture_region(x0, y0, w, h)
-
-            def pixel(x, y, x0=x0, y0=y0, w=w, h=h, bgra=bgra):
-                if not (x0 <= x < x0 + w and y0 <= y < y0 + h):
-                    return 0, 0, 0
-                i = ((y - y0) * w + (x - x0)) * 4
-                return bgra[i + 2], bgra[i + 1], bgra[i]
-
-            ok = find_ok(lines, pixel)
+            ok = await _dialog_ok_now(engine, area, anchor, front, find_ok)
             if ok:
                 print(f"{name}: {what} - pressing OK at {ok}.")
                 click(*ok)
                 clicked = True
+                if on is ress_on:
+                    await _auto_hunt_after_ress(engine, front, stop_event)
                 break
+        # One background game a turn. P. Ress waits for the offer in its own way.
+        others = [h for h in game_windows() if h != front] if ress_on.is_set() else []
+        if others and not clicked and not party_ress_busy.is_set():
+            turn += 1
+            hwnd = others[turn % len(others)]
+            if time.monotonic() >= retry_at.get(hwnd, 0.0):
+                try:
+                    clicked = await _accept_in_background(engine, hwnd, stop_event)
+                except Exception as e:
+                    print(f"A. RESS: couldn't look at a background game: {e}")
+                if clicked:
+                    retry_at[hwnd] = time.monotonic() + RESS_BACKGROUND_RETRY_SECONDS
         wait = RESS_AFTER_CLICK_SECONDS if clicked else RESS_CHECK_SECONDS
         await asyncio.to_thread(stop_event.wait, wait)
 
@@ -2194,7 +2374,7 @@ def geowalk_loop(stop_event):
             note=lambda text, label=label: print(f"{label}: {text}"),
             folder=GEOWALK_FOLDER, typing_lock=_typing_lock,
             stops=[(s["x"], s["y"], s.get("z")) for s in walk_spots.get() if s] if patrolling else None,
-            loop=patrolling, vitals=vitals.get, record=True,
+            loop=patrolling, vitals=vitals.get, record=True, see=True,
             show_tip=lambda xy: minimap_dot.set((xy[0], xy[1], time.monotonic())))
         walker.run()
         geowalk_on.clear()
@@ -2510,6 +2690,53 @@ def spam_loop(stop_event):
         wait_until(next_press)
     spam_on.clear()
 
+
+def mirror_loop(stop_event):
+    """While mirror_on is set: a listed key pressed while the main game is in
+    front is pressed once in every ticked game (in the background or
+    minimized). Only the listed keys are looked at. Nothing is copied while a
+    modifier is held (Alt+F4, Ctrl+1 on another hotbar...), while the helper
+    types or presses keys itself, or while an editor window is open."""
+    settings, keys = None, []
+    was_down = {}  # listed key -> down at the last look; a key not in it isn't a new press
+    followers, next_check = {}, 0.0  # game window -> the keys it skips
+    while not stop_event.is_set():
+        if not mirror_on.is_set():
+            was_down, next_check = {}, 0.0
+            time.sleep(0.05)
+            continue
+        if mirror_settings.get() is not settings:  # changed in MIRROREDIT
+            settings = mirror_settings.get()
+            keys = parse_key_list(settings["keys"])[0]
+            was_down, next_check = {}, 0.0
+        main = mirror_window.get()
+        now = time.perf_counter()
+        if now >= next_check:
+            next_check = now + 1.0
+            if not _u32.IsWindow(main or 0):
+                print("MIRROR: its main game closed - off.")
+                mirror_on.clear()
+                continue
+            followers = {hwnd: mirror_skip_keys(hwnd) for hwnd in mirror_followers(main)}
+        pressed = []
+        for vk in keys:
+            # The low bit catches a press so short it was over between two looks.
+            state = user32.GetAsyncKeyState(vk)
+            if vk in was_down and not was_down[vk] and state & 0x8001:
+                pressed.append(vk)
+            was_down[vk] = bool(state & 0x8000)
+        if (pressed and followers and user32.GetForegroundWindow() == main
+                and not _typing_lock.locked() and not overlay_input_open()
+                and not scan_running.is_set() and not any(is_down(m) for m in MODIFIER_KEYS)):
+            own = spam_keys_in(main)
+            presses = [(hwnd, vk) for vk in pressed if vk not in own
+                       for hwnd, skip in followers.items() if vk not in skip]
+            if presses:
+                post_keys(presses)
+        time.sleep(MIRROR_LOOK_SECONDS)
+    mirror_on.clear()
+
+
 _post_message = ctypes.WinDLL("user32").PostMessageW
 _post_message.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 _post_message.restype = wt.BOOL
@@ -2524,6 +2751,153 @@ def post_keys(presses):
     time.sleep(0.02)  # held a moment, so the game sees it down in at least one frame
     for hwnd, vk in presses:
         _post_message(hwnd, 0x0101, vk, 1 | (scan_code(vk) << 16) | (3 << 30))  # WM_KEYUP
+
+
+def post_click(hwnd, x, y):
+    """Left click at (x, y) of the window's picture without moving the real
+    mouse, for a window that isn't in front."""
+    point = (y << 16) | x
+    _post_message(hwnd, 0x0200, 0, point)  # WM_MOUSEMOVE
+    time.sleep(0.05)  # the game has to see the pointer over the button first
+    _post_message(hwnd, 0x0201, 1, point)  # WM_LBUTTONDOWN (MK_LBUTTON)
+    time.sleep(0.05)
+    _post_message(hwnd, 0x0202, 0, point)  # WM_LBUTTONUP
+
+
+def post_chat_line(hwnd, text):
+    """Type a chat line in a window that isn't in front: Enter, the text as
+    characters, Enter. If the game ignored the characters, Enter would only
+    open and close an empty chat line."""
+    post_keys([(hwnd, VK_RETURN)])
+    time.sleep(INVITE_CHAT_OPEN_DELAY_SECONDS)
+    for char in text:
+        _post_message(hwnd, 0x0102, ord(char), 1)  # WM_CHAR
+        time.sleep(INVITE_KEY_DELAY_SECONDS)
+    time.sleep(0.1)
+    post_keys([(hwnd, VK_RETURN)])
+
+
+def healer_target(hwnd, name, ress_vk=None):
+    """The healer's game, in the background: /target name, then the resurrect
+    key if given. Holds Spam and Mirror off meanwhile, so no key lands in the
+    open chat line. False if the helper was busy typing for too long."""
+    if not _typing_lock.acquire(timeout=5):
+        return False
+    try:
+        post_chat_line(hwnd, f"/target {name}")
+        if ress_vk is not None:
+            time.sleep(0.5)  # the target has to arrive from the server first
+            post_keys([(hwnd, ress_vk)])
+        return True
+    finally:
+        _typing_lock.release()
+
+
+def _closest_name(name, names):
+    """The one of names this name is: equal, or nearly (a letter lost when it
+    was read). The closest counts: alts' names can differ by one letter only."""
+    best = max(names, key=lambda n: difflib_ratio(name, n), default=None)
+    return best if best is not None and _same_name(name, best) else None
+
+
+def healer_window(healer):
+    """The healer's game window, or None."""
+    windows = {character_names.get(h): h for h in game_windows() if character_names.get(h)}
+    return windows.get(_closest_name(healer, list(windows)))
+
+
+def party_positions(main):
+    """The CP list as the party window of the main game shows it: in order,
+    without the main character (it isn't in its own party window)."""
+    names = [n for n in cp_names.get() if n]
+    me = _closest_name(character_names.get(main) or "", names)
+    return [n for n in names if n != me]
+
+
+async def _dead_party_names(engine, main, healer):
+    """Who looks dead from the main game: (names, positions no name is known
+    for). Position N in the party window is name N of the CP list, unless the
+    grey name reads as another name of that list (someone left, a summon)."""
+    dead, unknown = set(), []
+    me = character_names.get(main) or ""
+    hp = read_bar(main, 1)
+    if me and hp is not None and hp <= 0.01:
+        dead.add(_closest_name(me, [n for n in cp_names.get() if n]) or me)
+    members = read_party(main)
+    if any(m["hp"] <= 0.01 for m in members):
+        names = party_positions(main)
+        await _party_names(engine, members, set(names) | {healer})
+        for position, m in enumerate(members):
+            if m["hp"] <= 0.01:
+                if m["name"]:
+                    dead.add(m["name"])
+                elif position < len(names):
+                    dead.add(names[position])
+                else:
+                    unknown.append(position + 1)
+    return dead, unknown
+
+
+async def _mirror_ress_async(stop_event):
+    try:
+        engine = create_ocr_engine()
+    except ImportError:
+        print("MIRROR: resurrecting is disabled: the OCR packages can't be loaded.")
+        return
+    seen = {}  # name -> checks in a row it looked dead
+    tried = {}  # name -> time.monotonic() of the last try
+    next_cast, next_warning = 0.0, 0.0
+    while not stop_event.is_set():
+        await asyncio.to_thread(stop_event.wait, PARTY_RESS_CHECK_SECONDS)
+        settings = mirror_settings.get()
+        main = mirror_window.get()
+        healer = settings["healer"]
+        ress_vk = spam_key_vk(settings["ress_key"]) if settings["ress_key"] else None
+        # The party window is read off the screen: the main game must be in front.
+        if (not mirror_on.is_set() or not healer or ress_vk is None or party_ress_on.is_set()
+                or user32.GetForegroundWindow() != main):
+            seen.clear()
+            continue
+        try:
+            dead, unknown = await _dead_party_names(engine, main, healer)
+        except Exception as e:
+            print(f"MIRROR: couldn't read the party: {e}")
+            continue
+        seen = {n: seen.get(n, 0) + 1 for n in dead}
+        tried = {n: t for n, t in tried.items() if n in dead}
+        now = time.monotonic()
+        healer_hwnd = healer_window(healer)
+        # The same character as the CP list spells it, and as its status window read.
+        healer_dead = bool({healer, _closest_name(healer, [n for n in cp_names.get() if n])} & set(seen))
+        problem = None
+        if unknown:
+            problem = (f"position {unknown[0]} in the party window died, but the CP list has no name "
+                       "for it - fill it in with Edit CP.")
+        if healer_dead:
+            problem = f"{healer} is dead - nobody to resurrect with."
+        elif dead and not healer_hwnd:
+            problem = f"someone died, but no game window of {healer} is open."
+        if problem and now >= next_warning:
+            print(f"MIRROR: {problem}")
+            next_warning = now + PARTY_RESS_RETRY_SECONDS
+        if not healer_hwnd or healer_dead or now < next_cast:
+            continue
+        for name, count in seen.items():
+            if count < PARTY_RESS_DEAD_READINGS or now - tried.get(name, -1e9) < PARTY_RESS_RETRY_SECONDS:
+                continue
+            tried[name] = now
+            next_cast = now + MIRROR_RESS_GAP_SECONDS
+            print(f"MIRROR: {name} died - {healer}: /target {name}, key {settings['ress_key']}.")
+            if not await asyncio.to_thread(healer_target, healer_hwnd, name, ress_vk):
+                print("MIRROR: the helper was busy typing - trying again soon.")
+                tried.pop(name, None)
+            break
+
+
+def mirror_ress_loop(stop_event):
+    """While Mirror is on with a healer and a resurrect key set: the healer
+    resurrects whoever dies, from the background."""
+    asyncio.run(_mirror_ress_async(stop_event))
 
 
 def wait_until(deadline):
@@ -3257,6 +3631,200 @@ class SpamEditor:
         self._on_close()
 
 
+class MirrorEditor:
+    """MIRROREDIT window: which keys MIRROR copies and which characters get
+    them. Changes are used and saved to MIRROR_SETTINGS_PATH as you make them;
+    the keys field turns red while it holds something that can't be used."""
+
+    def __init__(self, overlay, on_close):
+        self._on_close = on_close
+        mirror_editor_open.set()  # MIRROR pauses while you type here
+
+        top = self.window = tk.Toplevel(overlay.root)
+        top.title("MirrorEdit")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=overlay.BG, highlightthickness=1,
+                      highlightbackground=overlay.BORDER, highlightcolor=overlay.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("mirror", OVERLAY_SCALE))
+        self._build()
+        self._grip = ResizeGrip(top, self._o, lambda: self._o.scale, self._rescale,
+                                "mirror", OVERLAY_SCALE_RANGE, step=0.05, proportional=True)
+
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        top.after(50, top.focus_force)
+
+    def _rescale(self, scale):
+        self._o.scale = scale
+        for child in self.window.winfo_children():
+            if child is not self._grip.widget:
+                child.destroy()
+        self._build()
+        self._grip.restyle(self._o)
+
+    def _build(self):
+        o, top = self._o, self.window
+        o._header(top, "MirrorEdit", self.close)
+        settings = mirror_settings.get()
+
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        tk.Label(body, text="Keys to copy", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(anchor="w")
+        self._keys_var = tk.StringVar(value=settings["keys"])
+        self._keys_entry = tk.Entry(body, textvariable=self._keys_var, bg=o.FIELD, fg=o.TEXT,
+                                    insertbackground=o.GOLD, relief="flat", highlightthickness=1,
+                                    highlightbackground=o.BUTTON_BORDER, highlightcolor=o.GOLD,
+                                    font=o._font(10), width=34)
+        self._keys_entry.pack(fill="x", pady=(o._px(2), 0), ipady=o._px(3))
+        self._keys_var.trace_add("write", lambda *_a: self._changed())
+        tk.Label(body, text="e.g. 1234567890 or 1 2 F1. Digits and letters are also copied "
+                            "while you type in chat, so leave out what you chat with.",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
+                 justify="left").pack(anchor="w", pady=(o._px(3), 0))
+
+        tk.Label(body, text="Characters that copy them", bg=o.BG, fg=o.LABEL,
+                 font=o._font(9)).pack(anchor="w", pady=(o._px(10), 0))
+        panel = tk.Frame(body, bg=o.FIELD, padx=o._px(8), pady=o._px(6),
+                         highlightthickness=1, highlightbackground=o.FIELD_BORDER)
+        panel.pack(fill="x", pady=(o._px(2), 0))
+        panel.columnconfigure(1, weight=1)
+        for column, heading in ((0, "Copy"), (1, "Character"), (2, "Keys it skips"), (3, "Healer")):
+            tk.Label(panel, text=heading, bg=o.FIELD, fg=o.DIM, font=o._font(8)).grid(
+                row=0, column=column, sticky="w", padx=(0, o._px(8)))
+        self._healer_var = tk.StringVar(value=settings["healer"])
+        self._window_rows = []  # [(character name, on var, skip var, skip entry)]
+        names = [character_names.get(h) for h in game_windows()]
+        for n, name in enumerate(names, 1):
+            saved = settings["windows"].get(name or "", {"on": False, "skip": ""})
+            state = "normal" if name else "disabled"
+            on = tk.BooleanVar(value=saved["on"])
+            tk.Checkbutton(panel, variable=on, bg=o.FIELD, activebackground=o.FIELD,
+                           selectcolor=o.BG, fg=o.TEXT, bd=0, highlightthickness=0,
+                           command=self._changed, state=state).grid(row=n, column=0, sticky="w")
+            tk.Label(panel, text=name or f"Game {n} (name not read yet)", bg=o.FIELD,
+                     fg=o.TEXT if name else o.DIM, font=o._font(9), anchor="w").grid(
+                row=n, column=1, sticky="w", padx=(0, o._px(8)))
+            skip = tk.StringVar(value=saved["skip"])
+            entry = self._entry(body=panel, var=skip, width=8)
+            entry.configure(state=state)
+            entry.grid(row=n, column=2, sticky="w", padx=(0, o._px(8)), pady=o._px(1), ipady=o._px(2))
+            skip.trace_add("write", lambda *_a: self._changed())
+            tk.Radiobutton(panel, variable=self._healer_var, value=name or f"?{n}", bg=o.FIELD,
+                           activebackground=o.FIELD, selectcolor=o.BG, fg=o.TEXT, bd=0,
+                           highlightthickness=0, command=self._changed, state=state).grid(
+                row=n, column=3, sticky="w")
+            if name:
+                self._window_rows.append((name, on, skip, entry))
+        if not names:
+            tk.Label(panel, text="No Lineage II windows open", bg=o.FIELD, fg=o.DIM,
+                     font=o._font(9)).grid(row=1, column=0, columnspan=4, sticky="w")
+        tk.Radiobutton(panel, text="No healer", variable=self._healer_var, value="", bg=o.FIELD,
+                       activebackground=o.FIELD, selectcolor=o.BG, fg=o.DIM, bd=0, highlightthickness=0,
+                       font=o._font(8), command=self._changed).grid(
+            row=len(names) + 2, column=2, columnspan=2, sticky="e")
+        tk.Label(body, text="The game you turn Mirror on in is the main one: only keys pressed "
+                            "there are copied, and never back to itself. A name shows once that "
+                            "game has been in front.",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
+                 justify="left").pack(anchor="w", pady=(o._px(3), 0))
+
+        tk.Label(body, text="Resurrecting the party", bg=o.BG, fg=o.LABEL,
+                 font=o._font(9)).pack(anchor="w", pady=(o._px(10), 0))
+        ress = tk.Frame(body, bg=o.BG)
+        ress.pack(fill="x", pady=(o._px(2), 0))
+        tk.Label(ress, text="Healer's resurrect key", bg=o.BG, fg=o.TEXT,
+                 font=o._font(9)).pack(side="left", padx=(0, o._px(8)))
+        self._ress_var = tk.StringVar(value=settings["ress_key"])
+        self._ress_entry = self._entry(body=ress, var=self._ress_var, width=6)
+        self._ress_entry.pack(side="left", ipady=o._px(3))
+        self._ress_var.trace_add("write", lambda *_a: self._changed())
+        o._button(ress, "Test /target", self._test_target).pack(side="right")
+        order = party_positions(game_hwnd())
+        tk.Label(body, text="Party window order, from Edit CP: "
+                            + (", ".join(f"{i}. {n}" for i, n in enumerate(order, 1)) or "no names saved"),
+                 bg=o.BG, fg=o.GOLD, font=o._font(8), wraplength=o._px(300),
+                 justify="left").pack(anchor="w", pady=(o._px(4), 0))
+        self._test_note = tk.Label(body, text="While Mirror is on, keep the main game in front. When someone's "
+                                              "name goes grey, the healer types /target and presses this key.",
+                                   bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300), justify="left")
+        self._test_note.pack(anchor="w", pady=(o._px(3), 0))
+
+        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
+        o._button(buttons, "Done", self.close).pack(fill="x")
+        self._changed()
+
+    def _entry(self, body, var, width):
+        o = self._o
+        return tk.Entry(body, textvariable=var, bg=o.FIELD, fg=o.TEXT, justify="center",
+                        insertbackground=o.GOLD, relief="flat", highlightthickness=1,
+                        highlightbackground=o.BUTTON_BORDER, highlightcolor=o.GOLD,
+                        font=o._font(10), width=width, disabledbackground=o.FIELD)
+
+    def _test_target(self):
+        """Makes the healer target the first name of the list, nothing more:
+        the only way to see that its game takes typing in the background."""
+        healer = mirror_settings.get()["healer"]
+        hwnd = healer_window(healer) if healer else None
+        names = party_positions(game_hwnd())
+        if not hwnd or not names:
+            self._test_note.configure(text="Choose a healer that's open, and save names with Edit CP, first.",
+                                      fg=self._o.RED)
+            return
+        threading.Thread(target=healer_target, args=(hwnd, names[0]), name="mirror-test",
+                         daemon=True).start()
+        print(f"MIRROREDIT: test - {healer}: /target {names[0]}.")
+        self._test_note.configure(text=f"Sent to {healer}: /target {names[0]}. Look at its game: "
+                                       "is that the target now?", fg=self._o.GOLD)
+
+    def _changed(self):
+        o = self._o
+        current = mirror_settings.get()
+        text = self._keys_var.get().strip()
+        vks, ok = parse_key_list(text)
+        ok = ok and bool(vks)
+        self._keys_entry.configure(fg=o.TEXT if ok else o.RED)
+        # Characters not open now keep what was saved for them.
+        windows = dict(current["windows"])
+        for name, on, skip, entry in self._window_rows:
+            entry.configure(fg=o.TEXT if parse_key_list(skip.get())[1] else o.RED)
+            windows[name] = {"on": bool(on.get()), "skip": skip.get().strip()}
+        ress_key = current["ress_key"]
+        ress_text = self._ress_var.get().strip()
+        ress_ok = ress_text == "" or spam_key_vk(ress_text) is not None
+        self._ress_entry.configure(fg=o.TEXT if ress_ok else o.RED)
+        if ress_ok:
+            ress_key = ress_text.upper() if len(ress_text) > 1 else ress_text
+        settings = {"keys": text if ok else current["keys"], "windows": windows,
+                    "healer": self._healer_var.get(), "ress_key": ress_key}
+        if settings != current:
+            mirror_settings.set(settings)
+            try:
+                save_mirror_settings(settings)
+            except OSError as e:
+                print(f"MIRROREDIT: could not save the settings: {e}")
+
+    def lift(self):
+        self.window.lift()
+        self.window.focus_force()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        settings = mirror_settings.get()
+        ticked = [name for name, w in settings["windows"].items() if w["on"]]
+        print(f"MIRROREDIT: keys {settings['keys']}, to {', '.join(ticked) or 'nobody'}; "
+              f"healer {settings['healer'] or 'none'}, resurrect key {settings['ress_key'] or 'none'}.")
+        mirror_editor_open.clear()
+        self.window.destroy()
+        self._on_close()
+
+
 # --- License ------------------------------------------------------------------
 # A key is 12 bytes in base32 (20 letters/digits, shown in groups of 5):
 # 2 bytes = expiry (days after LICENSE_EPOCH), 10 bytes = signature of
@@ -3525,6 +4093,43 @@ def client_size(hwnd):
     rect = wt.RECT()
     _u32.GetClientRect(hwnd, ctypes.byref(rect))
     return rect.right, rect.bottom
+
+
+_u32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
+_u32.PrintWindow.restype = wt.BOOL
+
+
+def window_picture(hwnd):
+    """The picture of a window that may be behind others, asked of Windows
+    instead of read off the screen: (width, height, BGRA pixel bytes), top row
+    first. None if there's none to have (minimized, or the call failed)."""
+    width, height = client_size(hwnd)
+    if _u32.IsIconic(hwnd) or width <= 0 or height <= 0:
+        return None
+    screen_dc = user32.GetDC(None)
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+    old = gdi32.SelectObject(mem_dc, bitmap)
+    try:
+        if not _u32.PrintWindow(hwnd, mem_dc, 3):  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+            return None
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        header.biWidth = width
+        header.biHeight = -height  # negative = top-down rows
+        header.biPlanes = 1
+        header.biBitCount = 32
+        header.biCompression = BI_RGB
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        if not gdi32.GetDIBits(mem_dc, bitmap, 0, height, pixels,
+                               ctypes.byref(header), DIB_RGB_COLORS):
+            return None
+        return width, height, pixels.raw
+    finally:
+        gdi32.SelectObject(mem_dc, old)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(None, screen_dc)
 
 
 def switch_to_game(hwnd):
@@ -4872,6 +5477,7 @@ class Overlay:
         self._scan_window = None
         self._instances = None
         self._spam_editor = None
+        self._mirror_editor = None
         self._phone_window = None
         self._hover_focus = False  # True while the overlay took focus for a hover
 
@@ -5106,6 +5712,13 @@ class Overlay:
         self._patrol_button = self._button(walk, "Patrol", patrol)
         self._patrol_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._button(walk, "Spots", self.open_spots).pack(side="left", fill="x", expand=True)
+        mirroring = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
+        mirroring.pack(fill="x", pady=(0, self._px(8)))
+        walk.pack_configure(pady=(0, gap))
+        self._mirror_button = self._button(mirroring, "Mirror", self.toggle_mirror)
+        self._mirror_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._button(mirroring, "MirrorEdit", self.open_mirror_editor).pack(
+            side="left", fill="x", expand=True)
         self._roam_button = self._button(extras, "Auto-roam", auto_roam)
         if SHOW_AUTO_ROAM:
             self._roam_button.pack(side="left", fill="x", expand=True, padx=(gap, 0))
@@ -5152,8 +5765,8 @@ class Overlay:
         elif not over and self._hover_focus:
             self._hover_focus = False
             # Leave the focus with an editor window you may be typing in.
-            if not (self._names_editor or self._scan_window or self._spam_editor) \
-                    and is_own_window(front):
+            if not (self._names_editor or self._scan_window or self._spam_editor
+                    or self._mirror_editor) and is_own_window(front):
                 activate_window(game_window.get())
         self.root.after(40, self._watch_focus)
 
@@ -5199,6 +5812,24 @@ class Overlay:
 
     def _spam_editor_closed(self):
         self._spam_editor = None
+
+    def toggle_mirror(self):
+        """MIRROR button: nobody to copy to yet - choose them first."""
+        if not mirror_on.is_set() and not mirror_followers(game_hwnd()):
+            print("MIRROR: no character ticked to copy to - opening MirrorEdit.")
+            self.open_mirror_editor()
+        else:
+            mirror()
+
+    def open_mirror_editor(self):
+        """MIRROREDIT button: open the mirror keys/characters editor, or bring it to the front."""
+        if self._mirror_editor:
+            self._mirror_editor.lift()
+        else:
+            self._mirror_editor = MirrorEditor(self, on_close=self._mirror_editor_closed)
+
+    def _mirror_editor_closed(self):
+        self._mirror_editor = None
 
     def open_spots(self):
         """SPOTS button: the saved spots PATROL walks between."""
@@ -5266,6 +5897,7 @@ class Overlay:
                                   (self._retaliate_button, retaliate_on, "Retaliate"),
                                   (self._walk_button, autowalk_on, "2 spots"),
                                   (self._roam_button, roam_on, "Auto-roam"),
+                                  (self._mirror_button, mirror_on, "Mirror"),
                                   (self._spam_button, spam_on, "Spam")):
             if on.is_set():
                 button.configure(text=f"■  Stop {label.lower()}", fg=self.RED)
@@ -5286,7 +5918,7 @@ class Overlay:
         rects = [(root.winfo_rootx(), root.winfo_rooty(),
                   root.winfo_width(), root.winfo_height())]
         for window in (self._names_editor, self._scan_window, self._instances,
-                       self._spam_editor, self._phone_window,
+                       self._spam_editor, self._mirror_editor, self._phone_window,
                        getattr(self, "_spots_window", None)):
             if window:
                 rects.append(window.rect())
@@ -7513,6 +8145,8 @@ def main():
         start_background(screenshot_loop, "screenshots"),
         start_background(target_ocr_loop, "target-ocr"),
         start_background(spam_loop, "spam"),
+        start_background(mirror_loop, "mirror"),
+        start_background(mirror_ress_loop, "mirror-ress"),
         start_background(autowalk_loop, "autowalk"),
         start_background(roam_loop, "auto-roam"),
         start_background(geowalk_loop, "auto-walk"),
