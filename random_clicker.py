@@ -2261,7 +2261,13 @@ def auto_roam():
 
 geowalk_on = threading.Event()  # set while AUTO WALK or PATROL is turned on
 geowalk_window = LatestValue()  # the game AUTO WALK walks in
-geowalk_mode = LatestValue()  # "explore" (AUTO WALK) or "patrol" (PATROL)
+geowalk_mode = LatestValue()  # "explore" (AUTO WALK), "patrol" (PATROL) or "path" (WALK PATH)
+geowalk_path = LatestValue()  # the recorded path's (x, y, z) points, while WALK PATH is on
+geowalk_path_name = LatestValue()  # its name (for messages / the Paths window)
+recording_path = threading.Event()  # set while RECORD PATH is recording a trail
+wasd_steer = threading.Event()  # steer recorded-path walks with the keyboard only (no mouse turns)
+pause_for_fights = threading.Event()  # pause a walk while Auto Hunt fights a monster, then carry on
+pause_for_fights.set()  # on by default - farming loops want to finish each kill before moving on
 geowalk_mode.set("explore")
 GEOWALK_FOLDER = os.path.join(CAPTURE_DIR, "geonav")
 WALK_SPOTS_PATH = os.path.join(SCRIPT_DIR, "walk_spots.json")
@@ -2330,6 +2336,79 @@ def patrol():
                              "round. Press PATROL again to stop.")
 
 
+def walk_path(name):
+    """Walk a recorded path by name (l2_geonav.load_path), round and round,
+    following the memory reader. Stops a walk already on."""
+    if geowalk_on.is_set():
+        geowalk_on.clear()
+        print("WALK PATH: off.")
+        return
+    try:
+        pts = _import_geonav().load_path(name)
+    except ImportError as e:
+        print(f"WALK PATH: can't start - {e}")
+        return
+    if not pts or len(pts) < 2:
+        print(f"WALK PATH: '{name}' has no points - record it first.")
+        return
+    geowalk_path.set(pts)
+    geowalk_path_name.set(name)
+    _start_geowalk("path", f"WALK PATH: on - walking '{name}' ({len(pts)} breadcrumbs), round and "
+                           "round. Press it again to stop.")
+
+
+def record_path_toggle(name=""):
+    """RECORD PATH: start sampling the character's position as you walk (a
+    breadcrumb trail), or stop and save it under `name` (auto-named if blank)."""
+    if recording_path.is_set():
+        recording_path.clear()  # the recording thread sees this, saves and clears up
+        print("RECORD PATH: stopping...")
+        return
+    if geowalk_on.is_set():
+        print("RECORD PATH: stop Auto Walk / Patrol / Walk Path first.")
+        return
+    game = game_hwnd()
+    if game not in game_windows():
+        print("RECORD PATH: click into the game first, then Record.")
+        return
+    recording_path.set()
+    threading.Thread(target=_record_path_worker, args=(game, name), daemon=True).start()
+
+
+def _record_path_worker(game, name):
+    try:
+        l2_geonav = _import_geonav()
+    except ImportError as e:
+        print(f"RECORD PATH: can't start - {e}")
+        recording_path.clear()
+        return
+    stop = threading.Event()
+
+    def watch():  # the button (turning recording off) ends it
+        while recording_path.is_set():
+            time.sleep(0.2)
+        stop.set()
+
+    threading.Thread(target=watch, daemon=True).start()
+    print("RECORD PATH: on - walk the route; press Record again to finish.")
+    try:
+        pts = l2_geonav.record_path(game, stop, note=lambda t: print(f"RECORD PATH: {t}"))
+    except Exception as e:
+        print(f"RECORD PATH: failed - {e}")
+        pts = []
+    finally:
+        recording_path.clear()
+    if len(pts) >= 2:
+        name = (name or "").strip() or time.strftime("path %H-%M-%S")
+        try:
+            l2_geonav.save_path(name, pts)
+            print(f"RECORD PATH: saved '{name}' ({len(pts)} breadcrumbs).")
+        except OSError as e:
+            print(f"RECORD PATH: couldn't save - {e}")
+    else:
+        print("RECORD PATH: too short - nothing saved (walk a bit before stopping).")
+
+
 def geowalk_loop(stop_event):
     """Runs AUTO WALK's walker (tools\\l2_geonav.GeoWalker) while it's on."""
     while not stop_event.is_set():
@@ -2351,7 +2430,8 @@ def geowalk_loop(stop_event):
 
         threading.Thread(target=watch, daemon=True).start()
         patrolling = geowalk_mode.get() == "patrol"
-        label = "PATROL" if patrolling else "AUTO WALK"
+        path_mode = geowalk_mode.get() == "path"
+        label = "WALK PATH" if path_mode else "PATROL" if patrolling else "AUTO WALK"
         vitals = LatestValue()
 
         def read_vitals():  # HP and the attack icon, about once a second
@@ -2374,7 +2454,10 @@ def geowalk_loop(stop_event):
             note=lambda text, label=label: print(f"{label}: {text}"),
             folder=GEOWALK_FOLDER, typing_lock=_typing_lock,
             stops=[(s["x"], s["y"], s.get("z")) for s in walk_spots.get() if s] if patrolling else None,
-            loop=patrolling, vitals=vitals.get, record=True, see=True,
+            path=geowalk_path.get() if path_mode else None,
+            wasd=path_mode and wasd_steer.is_set(),
+            fight_pause=pause_for_fights.is_set(), fighting=lambda: bool(current_target.get()),
+            loop=patrolling or path_mode, vitals=vitals.get, record=not path_mode, see=not path_mode,
             show_tip=lambda xy: minimap_dot.set((xy[0], xy[1], time.monotonic())))
         walker.run()
         geowalk_on.clear()
@@ -3441,6 +3524,140 @@ class SpotsWindow:
         spots = list(walk_spots.get())
         spots[i] = None
         save_walk_spots(spots)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        self.window.destroy()
+        self._on_close()
+
+
+class PathsWindow:
+    """PATHS window: record a trail of breadcrumbs as you walk it (sampled
+    from the memory reader), and walk a saved trail by itself, round and round.
+    Unlike the four patrol spots, a path keeps every turn of the route."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        try:
+            self._geonav = _import_geonav()
+        except ImportError as e:
+            self._geonav = None
+            print(f"PATHS: {e}")
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Paths")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("paths", OVERLAY_SCALE))
+        self._shown = None  # the names last drawn (rebuild the rows only when they change)
+        self._walk_buttons = {}
+        self._build()
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        self._refresh()
+
+    def _build(self):
+        o, top = self._o, self.window
+        o._header(top, "Paths", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        tk.Label(body, text="Record a trail as you walk it, then walk it by itself.",
+                 bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(anchor="w")
+        rec = tk.Frame(body, bg=o.BG)
+        rec.pack(fill="x", pady=(o._px(4), 0))
+        tk.Label(rec, text="Name", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(
+            side="left", padx=(0, o._px(6)))
+        self._name = tk.Entry(rec, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
+                              font=o._font(9), width=14, highlightthickness=1,
+                              highlightbackground=o.FIELD_BORDER)
+        self._name.pack(side="left", fill="x", expand=True, padx=(0, o._px(6)))
+        self._record_button = o._button(rec, "Record", self._toggle_record)
+        self._record_button.pack(side="left")
+        steer = tk.Frame(body, bg=o.BG)
+        steer.pack(fill="x", pady=(o._px(4), 0))
+        self._wasd_button = o._button(steer, "WASD steer: off", self._toggle_wasd)
+        self._wasd_button.pack(side="left")
+        self._fight_button = o._button(steer, "Pause for fights: on", self._toggle_fight)
+        self._fight_button.pack(side="left", padx=(o._px(8), 0))
+        self._rows = tk.Frame(body, bg=o.FIELD, padx=o._px(8), pady=o._px(6),
+                              highlightthickness=1, highlightbackground=o.FIELD_BORDER)
+        self._rows.pack(fill="x", pady=(o._px(6), 0))
+        self._rows.columnconfigure(0, weight=1)
+        tk.Label(body, text="Stand at the start, press Record, walk the route, press Record again "
+                            "to save. Walking a path needs the memory reader (run as administrator).",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
+                 justify="left").pack(anchor="w", pady=(o._px(4), 0))
+        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
+        o._button(buttons, "Done", self.close).pack(fill="x")
+
+    def _toggle_record(self):
+        record_path_toggle(self._name.get())
+
+    def _toggle_wasd(self):
+        (wasd_steer.clear if wasd_steer.is_set() else wasd_steer.set)()
+
+    def _toggle_fight(self):
+        (pause_for_fights.clear if pause_for_fights.is_set() else pause_for_fights.set)()
+
+    def _rebuild_rows(self, names):
+        for w in self._rows.winfo_children():
+            w.destroy()
+        th = self._rows and self._o
+        self._walk_buttons = {}
+        if not names:
+            tk.Label(self._rows, text="no saved paths yet", bg=th.FIELD, fg=th.DIM,
+                     font=th._font(9)).grid(row=0, column=0, sticky="w")
+            return
+        for i, name in enumerate(names):
+            lbl = tk.Label(self._rows, text=name, bg=th.FIELD, fg=th.TEXT, font=th._font(9),
+                           anchor="w", width=20)
+            lbl.grid(row=i, column=0, sticky="we")
+            wb = th._button(self._rows, "Walk", lambda n=name: walk_path(n))
+            wb.grid(row=i, column=1, padx=(th._px(6), th._px(4)), pady=th._px(2))
+            th._button(self._rows, "Delete", lambda n=name: self._delete(n)).grid(
+                row=i, column=2, pady=th._px(2))
+            self._walk_buttons[name] = (lbl, wb)
+
+    def _delete(self, name):
+        if not self._geonav:
+            return
+        if geowalk_on.is_set() and geowalk_mode.get() == "path" and geowalk_path_name.get() == name:
+            geowalk_on.clear()
+        self._geonav.delete_path(name)
+        self._shown = None  # redraw the list
+
+    def _refresh(self):
+        if not self.window.winfo_exists():
+            return
+        th = self._o
+        names = self._geonav.list_paths() if self._geonav else []
+        if names != self._shown:
+            self._shown = names
+            self._rebuild_rows(names)
+        self._record_button.configure(text="Stop" if recording_path.is_set() else "Record",
+                                      fg=th.GOLD if recording_path.is_set() else th.BUTTON_TEXT)
+        self._wasd_button.configure(text="WASD steer: on" if wasd_steer.is_set() else "WASD steer: off",
+                                    fg=th.GOLD if wasd_steer.is_set() else th.BUTTON_TEXT)
+        self._fight_button.configure(
+            text="Pause for fights: on" if pause_for_fights.is_set() else "Pause for fights: off",
+            fg=th.GOLD if pause_for_fights.is_set() else th.BUTTON_TEXT)
+        active = geowalk_path_name.get() if (geowalk_on.is_set() and geowalk_mode.get() == "path") else None
+        for name, (lbl, wb) in self._walk_buttons.items():
+            wb.configure(text="Stop" if name == active else "Walk")
+            lbl.configure(fg=th.GOLD if name == active else th.TEXT)
+        self.window.after(400, self._refresh)
 
     def lift(self):
         self.window.lift()
@@ -5711,7 +5928,8 @@ class Overlay:
         self._geowalk_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._patrol_button = self._button(walk, "Patrol", patrol)
         self._patrol_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(walk, "Spots", self.open_spots).pack(side="left", fill="x", expand=True)
+        self._button(walk, "Spots", self.open_spots).pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._button(walk, "Paths", self.open_paths).pack(side="left", fill="x", expand=True)
         mirroring = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
         mirroring.pack(fill="x", pady=(0, self._px(8)))
         walk.pack_configure(pady=(0, gap))
@@ -5841,6 +6059,16 @@ class Overlay:
     def _spots_closed(self):
         self._spots_window = None
 
+    def open_paths(self):
+        """PATHS button: record trails and walk saved ones."""
+        if getattr(self, "_paths_window", None):
+            self._paths_window.lift()
+        else:
+            self._paths_window = PathsWindow(self, on_close=self._paths_closed)
+
+    def _paths_closed(self):
+        self._paths_window = None
+
     def toggle_instances(self):
         """MULTIBAR button: open or close the game previews sidebar."""
         if self._instances:
@@ -5919,7 +6147,7 @@ class Overlay:
                   root.winfo_width(), root.winfo_height())]
         for window in (self._names_editor, self._scan_window, self._instances,
                        self._spam_editor, self._mirror_editor, self._phone_window,
-                       getattr(self, "_spots_window", None)):
+                       getattr(self, "_spots_window", None), getattr(self, "_paths_window", None)):
             if window:
                 rects.append(window.rect())
         overlay_rects.set(rects)
