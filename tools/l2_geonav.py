@@ -98,6 +98,13 @@ SENSE_SIDE = (20, 14)  # degrees to each side, and world units free there needed
 WALK_TURN_TIGHT = 20  # degrees off: stop walking while turning, where walls are near
 SENSE_SAME, SENSE_OFF = 40, 3.0  # held up that long twice within this many units: the sensor off this many seconds
 SENSE_WAIT = 2.0  # seconds held up by it: our position may be off - read /loc
+# The trained model (l2_seeing.ModelSight), for what the geodata lacks:
+MODEL_EVERY = 0.33  # seconds between pictures shown to it while walking
+MODEL_FRESH = 0.8  # seconds: an answer about an older picture isn't used
+MODEL_NEAR = 150  # world units free it sees the way we want to go: less, and we steer aside
+MODEL_CLEAR = 250  # world units free a way must have (to the model and the geodata) to steer at it
+MODEL_ASIDE = 45  # degrees off the way we want to go, at most
+MODEL_DODGE, MODEL_REST = 0.6, 2.0  # seconds steered aside, then at least this long not again
 STEP_OUT = 56  # world units out of a cell open only some ways, before the path (more than SENSE_STOP)
 REPLAN_EVERY = 1.5  # seconds at least between new paths for the next point being out of sight
 # Blocked by something the geodata doesn't have (/loc unchanged while walking):
@@ -573,10 +580,13 @@ class GeoWalker:
 
     def __init__(self, game, stop, busy=lambda: False, esc_stops=False, note=print,
                  folder=None, goal=None, typing_lock=None, stops=None, loop=False,
-                 vitals=lambda: None, show_tip=lambda xy: None, dot=None, record=False):
+                 vitals=lambda: None, show_tip=lambda xy: None, dot=None, record=False, see=False):
         self.game, self.stop, self.busy = game, stop, busy
         self.record = record  # keep pictures + what we knew, for teaching l2_seeing
         self.rec = None
+        self.see = see  # steer round what the trained model sees (l2_seeing.ModelSight)
+        self.sight = None
+        self.shown_t = 0.0  # when the model was last shown a picture
         self.show_tip = show_tip  # given the screen (x, y) the compass reads the cone from
         self.vitals = vitals
         self.hp = None  # the newest HP share read
@@ -599,6 +609,7 @@ class GeoWalker:
         self.odo_now = None  # the odometer's last reading (map pixels walked east, south) or None
         self.w_down = None  # when W was pressed (None: not held)
         self.engine = None
+        self.reader = None  # l2_reader.Reader: position straight from memory (None: use /loc)
         self.reached = self.stuck = 0
         self.turned = 0.0  # degrees turned since the cone was last read
 
@@ -709,9 +720,50 @@ class GeoWalker:
         return True
 
     # -- where am I
+    def _open_reader(self):
+        """Open the memory reader for this game, if we can. It gives the exact
+        position instantly and silently - no /loc to type, no stopping to read
+        it, and it works where /loc stays quiet (inside Replica). Needs the
+        helper to run elevated; if anything's off (not elevated, client patched
+        past what it can re-derive) we just fall back to typing /loc."""
+        try:
+            import l2_reader
+        except Exception as e:
+            self.note(f"position: using /loc (no memory reader: {e})")
+            return
+        try:
+            reader = l2_reader.Reader(r._window_pid(self.game))
+            reader.open()
+            reader.setup()
+        except Exception as e:
+            self.note(f"position: using /loc (memory reader off: {e})")
+            return
+        self.reader = reader
+        self.note("position: read straight from memory - chain "
+                  + " -> ".join("0x%X" % o for o in reader.chain)
+                  + f", field 0x{reader.pos_off:X}"
+                  + ("" if reader.pos_confirmed else " (unconfirmed by GetLocation)"))
+
     def read_loc(self):
-        """Type /loc and read the newest 'Current location' line. W is let go
-        first (with the chat open, keys type letters instead of walking)."""
+        """Where we are, as (x, y, z). Straight from the game's memory when the
+        reader is up (instant, silent - no need to stop walking or open the
+        chat, and it works where /loc doesn't); otherwise /loc is typed and
+        read back from the system window (W is let go first, or the keys would
+        type letters instead of walking)."""
+        if self.reader is not None:
+            try:
+                loc = self.reader.location()
+            except Exception as e:
+                self.note(f"memory read failed ({e}) - back to /loc")
+                self.reader.close()
+                self.reader = None
+            else:
+                if loc is not None:
+                    found = (int(round(loc[0])), int(round(loc[1])), int(round(loc[2])))
+                    if self.rec is not None:
+                        self.rec.event(t=time.monotonic(), loc=list(found))
+                    return found
+                # not in the world yet (loading, mid-teleport): try /loc this once.
         if self.engine is None:
             self.engine = r.create_ocr_engine()
         was_walking = "W" in self.held
@@ -809,6 +861,9 @@ class GeoWalker:
     # -- the walk
     def run(self):
         try:
+            self._open_reader()
+            if self.see:
+                self.sight = S.ModelSight(self.note)
             if self.record:
                 try:
                     self.rec = S.DriveRecorder()
@@ -826,6 +881,39 @@ class GeoWalker:
             self.note(f"reached {self.reached} goals, stuck {self.stuck} times")
             if self.rec is not None:
                 self.rec.close()
+            if self.sight is not None:
+                self.sight.close()
+            if self.reader is not None:
+                self.reader.close()
+                self.reader = None
+
+    def show_model(self):
+        """A picture of the game for the trained model, if one is due."""
+        now = time.monotonic()
+        if now - self.shown_t < MODEL_EVERY:
+            return
+        self.shown_t = now
+        gx, gy, gw, gh = r.game_client_rect(self.game)
+        w, h, b = r.capture_scaled(gx, gy, gw, gh, S.RECORD_SIZE[0], S.RECORD_SIZE[1])
+        self.sight.look(Image.frombuffer("RGBA", (w, h), b, "raw", "BGRA", 0, 1).copy(), self.camera)
+
+    def model_aside(self, want, pos, z):
+        """The trained model sees something near the way we want to go: the
+        map angle to steer at instead - nearest that way, clear to the model
+        and to the geodata. None: nothing seen (or no such way)."""
+        seen = self.sight.seen(MODEL_FRESH)
+        if seen is None:
+            return None
+        free, camera = seen
+        off = M.angle_diff(want, camera)
+        if abs(off) > max(free):
+            return None  # (not in view)
+        if free[min(free, key=lambda ray: abs(ray - off))] >= MODEL_NEAR:
+            return None
+        ways = [(camera + ray) % 360 for ray, units in free.items()
+                if units >= MODEL_CLEAR and abs(M.angle_diff(camera + ray, want)) <= MODEL_ASIDE
+                and S._free_along(self.geo, pos[0], pos[1], z, camera + ray, MODEL_CLEAR, entry=False) >= MODEL_CLEAR]
+        return min(ways, key=lambda a: abs(M.angle_diff(a, want))) if ways else None
 
     def _step_out(self, pos, z, toward):
         """Standing on a cell the geodata opens only some ways (a wall's or
@@ -984,6 +1072,7 @@ class GeoWalker:
         sensed_t = None  # since when a wall sensed right ahead (the geodata) holds us up
         replanned_t, replanned_at = 0.0, None  # when and where the path was last planned afresh for being out of sight
         sense_held_at, sense_off_until = None, 0.0  # where the geodata last held us up too long; it's off till
+        dodge_at, dodge_until, dodge_next = 0.0, 0.0, 0.0  # steering round what the model sees: at, till, next not before
 
         def minimap_kind():
             return None if self.mm.buttons is None else (self.mm.buttons[0] // 8, self.mm.buttons[1] // 8)
@@ -1237,6 +1326,19 @@ class GeoWalker:
                 self.camera, compass_t = seen, now
                 if "W" in self.held:
                     self.record_frame(seen, pos)
+            # The trained model sees something near: a moment aside. It only
+            # steers (no stop, no obstacle marked), now and then: where it
+            # sees wrong that costs a small detour, and the path brings us back.
+            if self.sight is not None and z is not None:
+                if "W" in self.held:
+                    self.show_model()
+                if now >= dodge_next:
+                    aside = self.model_aside(want, pos, z)
+                    if aside is not None:
+                        dodge_at, dodge_until, dodge_next = aside, now + MODEL_DODGE, now + MODEL_DODGE + MODEL_REST
+                        self.note(f"the model sees something near ahead - steering at {aside:.0f} (wanted {want:.0f})")
+                if now < dodge_until:
+                    want = dodge_at
             err = M.angle_diff(want, self.camera)
             if seen is not None:
                 steer_err = err  # measured, not guessed: no smoothing needed

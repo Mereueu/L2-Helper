@@ -8,9 +8,19 @@ A Windows overlay helper for Lineage II (PC version).
 - **Target** name read from the game's target window (Windows OCR).
 - **Spam**: presses chosen keys at a set speed - also in games that are in the background or
   minimized, and with its own keys per character (**SpamEdit**).
+- **Mirror / MirrorEdit**: keys pressed in the main game (the one Mirror was turned on in) are
+  pressed once in the characters ticked in MirrorEdit, also in the background or minimized. Only
+  the listed keys are copied (not clicks, and not while Shift, Ctrl, Alt or the Windows key is
+  held), so each character does what that key means on its own hotbar. Each character can skip
+  keys (Z on a healer). With a healer and its resurrect key chosen in MirrorEdit, whoever dies
+  (position N in the main game's party window = name N of the CP list, or the name read there)
+  is resurrected from the background: the healer gets `/target Name`, then that key.
 - **Invite CP / Edit CP**: types `/invite` for each saved name.
 - **Retaliate**: when the attack icon appears, clicks it, holds Ctrl and spams.
-- **A. Ress / A. Party**: accepts resurrections and party invitations.
+- **A. Ress / A. Party**: accepts resurrections and party invitations. After accepting a
+  resurrection, A. Ress waits 2 seconds and presses Z (Auto Hunt) once. A. Ress also watches the
+  games behind other windows and accepts there without switching to them (not minimized ones:
+  they have no picture to read).
 - **P. Ress**: when one of your characters in the party dies (HP bar empty in the party
   window, or the status window of the game in front) and the healer is alive: Spam off, switch
   to the healer, click the dead character's name in the party window, click the resurrection
@@ -84,3 +94,7 @@ License keys are checked with a secret that is **not** in this repository. Put i
 py -3.14 -m pip install pyinstaller
 .\build_exe.ps1
 ```
+
+`.\build_exe.ps1 -Trainer` builds `L2 Trainer.exe` and its `L2 Trainer files` folder (~5 GB, keep
+them together, next to `L2 Helper.exe`). Double-click it to label the new recorded walks and train
+the walking model; the first run on a PC downloads DINOv2 (needs internet).
