@@ -2264,6 +2264,10 @@ geowalk_window = LatestValue()  # the game AUTO WALK walks in
 geowalk_mode = LatestValue()  # "explore" (AUTO WALK), "patrol" (PATROL) or "path" (WALK PATH)
 geowalk_path = LatestValue()  # the recorded path's (x, y, z) points, while WALK PATH is on
 geowalk_path_name = LatestValue()  # its name (for messages / the Paths window)
+geowalk_zone_radius = LatestValue()  # world-unit radius, while HUNT ZONE is on
+zone_radius_value = LatestValue()  # last radius typed in the Hunt Zone window
+zone_radius_value.set(800.0)
+wanted_types = set()  # NPC template ids the hunt zone goes for (empty = any); shared with the walker
 recording_path = threading.Event()  # set while RECORD PATH is recording a trail
 wasd_steer = threading.Event()  # steer recorded-path walks with the keyboard only (no mouse turns)
 pause_for_fights = threading.Event()  # pause a walk while Auto Hunt fights a monster, then carry on
@@ -2357,6 +2361,62 @@ def walk_path(name):
                            "round. Press it again to stop.")
 
 
+def add_wanted_type():
+    """HUNT ZONE 'Add target': remember the TYPE of the monster you have
+    selected, so the zone goes for any of that kind."""
+    game = game_hwnd()
+    if game not in game_windows():
+        print("HUNT ZONE: click into the game first.")
+        return
+    try:
+        import l2_reader
+        rd = l2_reader.Reader(_window_pid(game))
+        rd.open()
+        rd.setup()
+    except Exception as e:
+        print(f"HUNT ZONE: can't read memory ({e}) - run as administrator.")
+        return
+    try:
+        t = rd.target_type()
+    finally:
+        rd.close()
+    if t is None:
+        print("HUNT ZONE: select a monster in the game first, then Add target.")
+        return
+    wanted_types.add(t)
+    print(f"HUNT ZONE: added monster type {t}. Going for {len(wanted_types)}: {sorted(wanted_types)}.")
+
+
+def clear_wanted_types():
+    wanted_types.clear()
+    print("HUNT ZONE: wanted list cleared - will roam to any monster.")
+
+
+def hunt_zone(radius):
+    """HUNT ZONE: roam only within `radius` world units of where you stand now
+    (Auto Hunt fights whatever you pull). Toggles a walk already on off."""
+    if geowalk_on.is_set():
+        geowalk_on.clear()
+        print("HUNT ZONE: off.")
+        return
+    try:
+        radius = float(radius)
+    except (TypeError, ValueError):
+        print("HUNT ZONE: type a radius in world units first (e.g. 800).")
+        return
+    if radius < 100:
+        print("HUNT ZONE: radius too small - use at least 100.")
+        return
+    game = game_hwnd()
+    if game not in game_windows():
+        print("HUNT ZONE: click into the game first.")
+        return
+    zone_radius_value.set(radius)
+    geowalk_zone_radius.set(radius)
+    _start_geowalk("zone", f"HUNT ZONE: on - roaming within {radius:.0f} units of where you stand. "
+                           "Press it again to stop.")
+
+
 def record_path_toggle(name=""):
     """RECORD PATH: start sampling the character's position as you walk (a
     breadcrumb trail), or stop and save it under `name` (auto-named if blank)."""
@@ -2431,7 +2491,9 @@ def geowalk_loop(stop_event):
         threading.Thread(target=watch, daemon=True).start()
         patrolling = geowalk_mode.get() == "patrol"
         path_mode = geowalk_mode.get() == "path"
-        label = "WALK PATH" if path_mode else "PATROL" if patrolling else "AUTO WALK"
+        zone_mode = geowalk_mode.get() == "zone"
+        label = ("WALK PATH" if path_mode else "PATROL" if patrolling
+                 else "HUNT ZONE" if zone_mode else "AUTO WALK")
         vitals = LatestValue()
 
         def read_vitals():  # HP and the attack icon, about once a second
@@ -2455,7 +2517,9 @@ def geowalk_loop(stop_event):
             folder=GEOWALK_FOLDER, typing_lock=_typing_lock,
             stops=[(s["x"], s["y"], s.get("z")) for s in walk_spots.get() if s] if patrolling else None,
             path=geowalk_path.get() if path_mode else None,
-            wasd=path_mode and wasd_steer.is_set(),
+            zone_radius=geowalk_zone_radius.get() if zone_mode else None,
+            wanted_types=wanted_types,
+            wasd=zone_mode or (path_mode and wasd_steer.is_set()),  # hunt zone always steers with WASD
             fight_pause=pause_for_fights.is_set(), fighting=lambda: bool(current_target.get()),
             loop=patrolling or path_mode, vitals=vitals.get, record=not path_mode, see=not path_mode,
             show_tip=lambda xy: minimap_dot.set((xy[0], xy[1], time.monotonic())))
@@ -3590,6 +3654,12 @@ class PathsWindow:
         self._wasd_button.pack(side="left")
         self._fight_button = o._button(steer, "Pause for fights: on", self._toggle_fight)
         self._fight_button.pack(side="left", padx=(o._px(8), 0))
+        wrow = tk.Frame(body, bg=o.BG)
+        wrow.pack(fill="x", pady=(o._px(4), 0))
+        o._button(wrow, "Add target", lambda: add_wanted_type()).pack(side="left", padx=(0, o._px(6)))
+        o._button(wrow, "Clear", lambda: clear_wanted_types()).pack(side="left", padx=(0, o._px(6)))
+        self._wanted = tk.Label(wrow, text="", bg=o.BG, fg=o.GOLD, font=o._font(8))
+        self._wanted.pack(side="left")
         self._rows = tk.Frame(body, bg=o.FIELD, padx=o._px(8), pady=o._px(6),
                               highlightthickness=1, highlightbackground=o.FIELD_BORDER)
         self._rows.pack(fill="x", pady=(o._px(6), 0))
@@ -3653,10 +3723,100 @@ class PathsWindow:
         self._fight_button.configure(
             text="Pause for fights: on" if pause_for_fights.is_set() else "Pause for fights: off",
             fg=th.GOLD if pause_for_fights.is_set() else th.BUTTON_TEXT)
+        self._wanted.configure(text=(f"go for types {sorted(wanted_types)}" if wanted_types
+                                     else "go for any monster"))
         active = geowalk_path_name.get() if (geowalk_on.is_set() and geowalk_mode.get() == "path") else None
         for name, (lbl, wb) in self._walk_buttons.items():
             wb.configure(text="Stop" if name == active else "Walk")
             lbl.configure(fg=th.GOLD if name == active else th.TEXT)
+        self.window.after(400, self._refresh)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        self.window.destroy()
+        self._on_close()
+
+
+class ZoneWindow:
+    """HUNT ZONE window: roam only within a radius of where you stand, so Auto
+    Hunt keeps to one area. Stand at the centre, set a radius, press Start here."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Hunt Zone")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("zone", OVERLAY_SCALE))
+        self._build()
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        self._refresh()
+
+    def _build(self):
+        o, top = self._o, self.window
+        o._header(top, "Hunt Zone", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        tk.Label(body, text="Roam only within a radius of where you stand.",
+                 bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(anchor="w")
+        row = tk.Frame(body, bg=o.BG)
+        row.pack(fill="x", pady=(o._px(4), 0))
+        tk.Label(row, text="Radius", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(
+            side="left", padx=(0, o._px(6)))
+        self._radius = tk.Entry(row, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
+                                font=o._font(9), width=8, highlightthickness=1,
+                                highlightbackground=o.FIELD_BORDER)
+        self._radius.insert(0, f"{zone_radius_value.get():.0f}")
+        self._radius.pack(side="left", padx=(0, o._px(6)))
+        tk.Label(row, text="world units", bg=o.BG, fg=o.DIM, font=o._font(8)).pack(side="left")
+        self._start_button = o._button(body, "Start here", self._toggle)
+        self._start_button.pack(anchor="w", pady=(o._px(6), 0))
+        tk.Label(body, text="Go only for certain monsters: target one and Add it (leave empty for any).",
+                 bg=o.BG, fg=o.LABEL, font=o._font(8), wraplength=o._px(280),
+                 justify="left").pack(anchor="w", pady=(o._px(6), 0))
+        wrow = tk.Frame(body, bg=o.BG)
+        wrow.pack(fill="x", pady=(o._px(2), 0))
+        o._button(wrow, "Add target", lambda: add_wanted_type()).pack(side="left", padx=(0, o._px(6)))
+        o._button(wrow, "Clear", lambda: clear_wanted_types()).pack(side="left")
+        self._wanted = tk.Label(body, text="", bg=o.BG, fg=o.GOLD, font=o._font(8),
+                                wraplength=o._px(280), justify="left")
+        self._wanted.pack(anchor="w", pady=(o._px(2), 0))
+        self._status = tk.Label(body, text="", bg=o.BG, fg=o.DIM, font=o._font(8),
+                                wraplength=o._px(280), justify="left")
+        self._status.pack(anchor="w", pady=(o._px(4), 0))
+        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
+        o._button(buttons, "Done", self.close).pack(fill="x")
+
+    def _toggle(self):
+        hunt_zone(self._radius.get())
+
+    def _refresh(self):
+        if not self.window.winfo_exists():
+            return
+        th = self._o
+        on = geowalk_on.is_set() and geowalk_mode.get() == "zone"
+        self._start_button.configure(text="Stop" if on else "Start here",
+                                     fg=th.GOLD if on else th.BUTTON_TEXT)
+        self._wanted.configure(text=(f"wanted monster types: {sorted(wanted_types)}"
+                                     if wanted_types else "wanted: any monster"))
+        if on and geowalk_zone_radius.get():
+            self._status.configure(text=f"roaming within {geowalk_zone_radius.get():.0f} units of the centre")
+        else:
+            self._status.configure(text="stand at the centre, set a radius, then Start here")
         self.window.after(400, self._refresh)
 
     def lift(self):
@@ -5929,7 +6089,8 @@ class Overlay:
         self._patrol_button = self._button(walk, "Patrol", patrol)
         self._patrol_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._button(walk, "Spots", self.open_spots).pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(walk, "Paths", self.open_paths).pack(side="left", fill="x", expand=True)
+        self._button(walk, "Paths", self.open_paths).pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._button(walk, "Zone", self.open_zone).pack(side="left", fill="x", expand=True)
         mirroring = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
         mirroring.pack(fill="x", pady=(0, self._px(8)))
         walk.pack_configure(pady=(0, gap))
@@ -6069,6 +6230,16 @@ class Overlay:
     def _paths_closed(self):
         self._paths_window = None
 
+    def open_zone(self):
+        """ZONE button: roam only within a radius of where you stand."""
+        if getattr(self, "_zone_window", None):
+            self._zone_window.lift()
+        else:
+            self._zone_window = ZoneWindow(self, on_close=self._zone_closed)
+
+    def _zone_closed(self):
+        self._zone_window = None
+
     def toggle_instances(self):
         """MULTIBAR button: open or close the game previews sidebar."""
         if self._instances:
@@ -6147,7 +6318,8 @@ class Overlay:
                   root.winfo_width(), root.winfo_height())]
         for window in (self._names_editor, self._scan_window, self._instances,
                        self._spam_editor, self._mirror_editor, self._phone_window,
-                       getattr(self, "_spots_window", None), getattr(self, "_paths_window", None)):
+                       getattr(self, "_spots_window", None), getattr(self, "_paths_window", None),
+                       getattr(self, "_zone_window", None)):
             if window:
                 rects.append(window.rect())
         overlay_rects.set(rects)

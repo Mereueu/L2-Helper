@@ -42,6 +42,7 @@ no-access pages; the reader runs at idle priority and closes the handle when
 done.
 """
 import ctypes
+import math
 import os
 import struct
 import sys
@@ -52,6 +53,15 @@ from ctypes import wintypes as wt
 # cross-checked against what it derives, so a mismatch shows up in --dump.
 DOC_CHAIN = (0x58, 0x38, 0x00, 0x3C, 0x3DC)  # GEngine (deref) then add+deref each
 DOC_POS = 0x1F4  # character + this = X (float), +4 = Y, +8 = Z
+
+# The level's actor list (for seeing what's nearby). The ULevel pointer sits on
+# the controller; its offset is found at runtime by the pawn-membership scan
+# (robust to layout changes), the rest are the TArray/actor fields read out of
+# ULevel::FindActorWithCreatureID and confirmed on this client.
+ACTORS_DATA_OFF = 0x38   # ULevel + this = Actors.Data (array of AActor*)
+ACTORS_COUNT_OFF = 0x3C  # ULevel + this = Actors.Count
+ACTOR_CID_OFF = 0x58     # actor + this = creature id (-1 / 0 = not a spawned creature)
+ACTOR_TYPE_OFF = 0x148   # actor + this = NPC template id (the "kind")
 
 MODULE = "Engine.dll"
 # The exported symbols we need: (our key, name substrings all present in the
@@ -162,6 +172,7 @@ class Reader:
         self.func_va = {}  # name -> address of each looked-up export
         self.target_off = None  # controller + this = SelectedActor (the combat target); None if not found
         self._export_table = []  # (name, rva) from the file, for optional lookups
+        self.level_off = None  # controller + this = ULevel (found by the pawn-membership scan)
 
     # -- open / close
     def __enter__(self):
@@ -537,6 +548,89 @@ class Reader:
     def has_target(self):
         """True if a combat target is selected right now."""
         return self.target() is not None
+
+    def target_type(self):
+        """The NPC template id ('kind') of the current target, or None."""
+        t = self.target()
+        return self._i(t + ACTOR_TYPE_OFF) if t else None
+
+    # -- the level's actor list (what's nearby)
+    def _i(self, addr):
+        b = self.read(addr, 4)
+        return int.from_bytes(b, "little", signed=True) if b else None
+
+    def level(self):
+        """The ULevel pointer (holds the actor list). Its offset on the
+        controller is found once by scanning for the field whose Actors array
+        contains our own pawn, then cached."""
+        c = self.controller()
+        if not c:
+            return None
+        if self.level_off is not None:
+            return self.read_ptr(c + self.level_off)
+        pawn = self.read_ptr(c + self.chain[-1])
+        if not pawn:
+            return None
+        for o in range(0, 0x900, 4):
+            v = self.read_ptr(c + o)
+            if not v or v < 0x10000:
+                continue
+            cnt = self._i(v + ACTORS_COUNT_OFF)
+            if cnt is None or not (1 <= cnt <= 30000):
+                continue
+            data = self.read_ptr(v + ACTORS_DATA_OFF)
+            if not data or not self.read_ptr(data):
+                continue
+            for i in range(min(cnt, 3000)):
+                if self.read_ptr(data + i * 4) == pawn:
+                    self.level_off = o
+                    return v
+        return None
+
+    def actors(self):
+        """Every actor-pointer in the level's list (non-null)."""
+        lvl = self.level()
+        if not lvl:
+            return []
+        cnt = self._i(lvl + ACTORS_COUNT_OFF)
+        data = self.read_ptr(lvl + ACTORS_DATA_OFF)
+        if not cnt or not data:
+            return []
+        out = []
+        for i in range(min(cnt, 5000)):
+            a = self.read_ptr(data + i * 4)
+            if a:
+                out.append(a)
+        return out
+
+    def actor_info(self, a):
+        """{addr, cid, type, pos} for one actor (pos is (x,y,z) or None)."""
+        b = self.read(a + self.pos_off, 12)
+        return {"addr": a, "cid": self._i(a + ACTOR_CID_OFF),
+                "type": self._i(a + ACTOR_TYPE_OFF),
+                "pos": struct.unpack("<fff", b) if b else None}
+
+    def nearby(self, origin=None, radius=None, types=None):
+        """Spawned creatures near `origin` (default: me), nearest first, as
+        [(distance, info)]. Skips non-creatures (cid -1/0). `types`: keep only
+        these NPC template ids. `radius`: keep only within this distance."""
+        me = origin
+        if me is None:
+            loc = self.location()
+            me = loc[:2] if loc else None
+        out = []
+        for a in self.actors():
+            info = self.actor_info(a)
+            if info["cid"] in (None, -1, 0) or not info["pos"]:
+                continue
+            if types is not None and info["type"] not in types:
+                continue
+            d = math.dist(info["pos"][:2], me) if me else 0.0
+            if radius is not None and d > radius:
+                continue
+            out.append((d, info))
+        out.sort(key=lambda t: t[0])
+        return out
 
 
 def setup(name=None, pid=None):
