@@ -846,6 +846,8 @@ class GeoWalker:
         self._diverting = False     # on a path, currently heading to a wanted monster
         self._divert_goal = None    # that monster's position
         self._wanted_t = 0.0        # when we last scanned for wanted monsters
+        self._geo_region = None     # region the geodata-present check was last run for
+        self._geo_here = False      # is there geodata for where we are (the wall sensor needs it)
         self.typing_lock = typing_lock
         self.held = set()
         self.camera = None  # map degrees the camera looks (= where W walks)
@@ -1782,11 +1784,19 @@ class GeoWalker:
             # times, and turning walks a curve.)
             # (Held up here twice already: it may see a wall the game lets us
             # past - off a while, the bumper alone then.)
+            # The geodata wall sensor runs wherever there IS geodata - in every
+            # mode, recorded paths and trails included - and only switches off
+            # where the region has none (e.g. inside Replica), so it never
+            # invents walls there.
+            reg_key = G.region_of(pos[0], pos[1])
+            if reg_key != self._geo_region:
+                self._geo_region = reg_key
+                self._geo_here = os.path.exists(os.path.join(G.GEO_DIR, "%d_%d.l2j" % reg_key))
             ahead = min([S._free_along(self.geo, pos[0], pos[1], z, self.camera, SENSE_STOP + 16, entry=False)]
                         + [S._free_along(self.geo, pos[0], pos[1], z, self.camera + side, SENSE_SIDE[1] + 8,
                                          entry=False) * SENSE_STOP / SENSE_SIDE[1]
                            for side in (-SENSE_SIDE[0], SENSE_SIDE[0])]) \
-                if z is not None and now >= sense_off_until and not self.path_mode else None
+                if z is not None and now >= sense_off_until and self._geo_here else None
             if ahead is not None and ahead < SENSE_STOP:
                 if self.wasd:
                     for k in ("W", "A", "S", "D"):
