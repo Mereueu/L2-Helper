@@ -1894,19 +1894,25 @@ class GeoWalker:
                     self.cam0 = obs if self.cam0 is None else (self.cam0 + 0.5 * M.angle_diff(obs, self.cam0)) % 360
                     self.camera = mh  # our real direction of travel, for the wall sensor and the log
                     self._wasd_pos0 = list(pos)  # measure the next stretch afresh
-                if sensed_t is not None:
-                    off, keys = 0.0, set()  # a wall sensed ahead: hold still
-                elif self.cam0 is None:
+                if self.cam0 is None:
                     off, keys = 0.0, {"W"}  # go forward once to learn cam0
                 else:
                     off, combo = min(WASD_COMBOS,
                                      key=lambda c: abs(M.angle_diff(c[0], M.angle_diff(want, self.cam0))))
                     keys = set(combo)
+                # The way we're about to move is the camera plus this combo's
+                # offset (we strafe while the camera stays put) - the wall sensor
+                # checks THIS, so it sees the wall we'd walk into, not the one the
+                # camera faces. Keep it set even while held up, so the sensor
+                # keeps watching the way we want to go.
+                self._wasd_off = off
+                if sensed_t is not None:
+                    keys = set()  # a wall in the way we want to go: hold still until it reroutes
                 for k in ("W", "A", "S", "D"):
                     if (k in keys) != (k in self.held):
                         self.key(k, k in keys)
                 if keys != self._wasd_keys:
-                    self._wasd_keys, self._wasd_off = keys, off
+                    self._wasd_keys = keys
                     self._wasd_pos0 = list(pos) if keys else None
                 if keys and walk_since is None:
                     walk_since = now
@@ -2005,11 +2011,16 @@ class GeoWalker:
             if reg_key != self._geo_region:
                 self._geo_region = reg_key
                 self._geo_here = os.path.exists(os.path.join(G.GEO_DIR, "%d_%d.l2j" % reg_key))
-            ahead = min([S._free_along(self.geo, pos[0], pos[1], z, self.camera, SENSE_STOP + 16, entry=False)]
-                        + [S._free_along(self.geo, pos[0], pos[1], z, self.camera + side, SENSE_SIDE[1] + 8,
+            # The direction we're really moving: in WASD that's the camera plus
+            # the held combo's offset (we strafe while the camera stays put), so
+            # sense the wall we'd walk into, not the one the camera faces.
+            sense_dir = ((self.cam0 + self._wasd_off) % 360 if self.cam0 is not None else None) \
+                if self.wasd else self.camera
+            ahead = min([S._free_along(self.geo, pos[0], pos[1], z, sense_dir, SENSE_STOP + 16, entry=False)]
+                        + [S._free_along(self.geo, pos[0], pos[1], z, sense_dir + side, SENSE_SIDE[1] + 8,
                                          entry=False) * SENSE_STOP / SENSE_SIDE[1]
                            for side in (-SENSE_SIDE[0], SENSE_SIDE[0])]) \
-                if z is not None and now >= sense_off_until and self._geo_here else None
+                if z is not None and sense_dir is not None and now >= sense_off_until and self._geo_here else None
             if ahead is not None and ahead < SENSE_STOP:
                 if self.wasd:
                     for k in ("W", "A", "S", "D"):
@@ -2021,7 +2032,16 @@ class GeoWalker:
                 if sensed_t is None:
                     sensed_t = now
                     self.note(f"wall {ahead:.0f} units ahead in the geodata (at {pos[0]:.0f},{pos[1]:.0f},"
-                              f" facing {self.camera:.0f}) - stopped, turning to the path")
+                              f" heading {sense_dir:.0f}) - stopped, rerouting")
+                    # Reroute round it now: plan a geodata path to the breadcrumb
+                    # instead of standing there (or walking through). If there's
+                    # a way round, follow it and carry on.
+                    if self._geo_here and goal is not None and z is not None:
+                        detour = self.geo.plan(pos, goal, z)
+                        if detour and len(detour) > 1:
+                            path, sensed_t = detour, None
+                            self.note(f"routing round the wall to {goal[0]:.0f},{goal[1]:.0f}"
+                                      f" ({len(detour)} pts)")
             else:
                 sensed_t = None
             if sensed_t and now - sensed_t > SENSE_WAIT:
