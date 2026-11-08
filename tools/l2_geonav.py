@@ -79,6 +79,9 @@ WASD_COMBOS = [(0.0, ("W",)), (45.0, ("W", "A")), (90.0, ("A",)), (135.0, ("S", 
 WASD_LEARN_MOVE = 24  # world units moved before the observed heading is trusted to update cam0
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
 HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
+STUCK_SECS = 2.5   # seconds not moving toward the goal on a path/WASD walk before we unstick
+STUCK_MOVE = 24    # world units of movement that counts as "still going" (resets the stuck timer)
+TRAIL_CLEARANCE = 8  # cells (128 units) a generated trail keeps from walls (wider than a plain path)
 CLEARANCE = 5  # cells: keep this far from trees and walls where possible (the position runs on a guess between /locs)
 SLOPE_FREE = 8  # height change per cell (16 units) that costs nothing extra (~27 degrees)
 SLOPE_COST = 6  # extra cost of steeper ground, growing with the square of the slope
@@ -365,9 +368,11 @@ class GeoMap:
             return float(reach)
         return min(float(reach), float(np.hypot(*(closed - n).T).min()) * G.CELL)
 
-    def plan(self, start, goal, z):
+    def plan(self, start, goal, z, clearance=None):
         """A* on cells (8 directions) between start and goal (world x, y),
-        avoiding cells near obstacles. Returns world points or None."""
+        avoiding cells near obstacles. `clearance`: cells to keep from walls
+        (default CLEARANCE). Returns world points or None."""
+        clr = CLEARANCE if clearance is None else clearance
         import cv2
         # World cells (world // 16) - the search area may span region borders.
         s = (int(start[0] // G.CELL), int(start[1] // G.CELL))
@@ -386,7 +391,7 @@ class GeoMap:
         free[:, 1:] &= np.abs(zz[:, 1:] - zz[:, :-1]) <= G.MAX_STEP
         free[:, :-1] &= np.abs(zz[:, 1:] - zz[:, :-1]) <= G.MAX_STEP
         dist = cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, 3)
-        penalty = np.where(dist < CLEARANCE, (CLEARANCE - dist) * 3.0, 0.0)
+        penalty = np.where(dist < clr, (clr - dist) * 3.0, 0.0)
         # Slopes: gentle ones are free, steeper ones cost more and more - so
         # the path goes round a hill rather than up and over it.
         slope = np.zeros(zz.shape, np.float32)
@@ -441,7 +446,7 @@ class GeoMap:
         keep, i = [cells[0]], 0
         while i < len(cells) - 1:
             j = len(cells) - 1
-            while j > i + 1 and not self._clear(free, dist, cells[i], cells[j]):
+            while j > i + 1 and not self._clear(free, dist, cells[i], cells[j], clr):
                 j -= 1
             keep.append(cells[j])
             i = j
@@ -521,11 +526,11 @@ class GeoMap:
         return a, b
 
     @staticmethod
-    def _clear(free, dist, a, b):
+    def _clear(free, dist, a, b, clearance=CLEARANCE):
         n = int(max(abs(b[0] - a[0]), abs(b[1] - a[1]))) + 1
         for t in np.linspace(0, 1, n):
             x, y = int(round(a[0] + (b[0] - a[0]) * t)), int(round(a[1] + (b[1] - a[1]) * t))
-            if not free[x, y] or (dist[x, y] < CLEARANCE and t not in (0, 1)):
+            if not free[x, y] or (dist[x, y] < clearance and t not in (0, 1)):
                 return False
         return True
 
@@ -754,7 +759,7 @@ def trail_between(spots, note=print, gap=PATH_RECORD_GAP):
     trail = [(float(spots[0][0]), float(spots[0][1]), float(z0))]
     for a, b in zip(spots, spots[1:]):
         z = a[2] if len(a) > 2 and a[2] is not None else z0
-        leg = geo.plan((a[0], a[1]), (b[0], b[1]), z)
+        leg = geo.plan((a[0], a[1]), (b[0], b[1]), z, clearance=TRAIL_CLEARANCE)
         if not leg:
             try:
                 import l2_route
@@ -848,6 +853,9 @@ class GeoWalker:
         self._wanted_t = 0.0        # when we last scanned for wanted monsters
         self._geo_region = None     # region the geodata-present check was last run for
         self._geo_here = False      # is there geodata for where we are (the wall sensor needs it)
+        self._stuck_pos = None      # where we last made real headway (to notice being pinned)
+        self._stuck_t = 0.0         # when that was
+        self._stuck_tries = 0       # unstick attempts in a row (each backs off a little further)
         self.typing_lock = typing_lock
         self.held = set()
         self.camera = None  # map degrees the camera looks (= where W walks)
@@ -1204,6 +1212,23 @@ class GeoWalker:
         """Is there a spot after spot i (round and round: always)?"""
         return self.loop or i + 1 < len(self.stops)
 
+    def _unstick(self, pos):
+        """Pinned against something on a path/WASD walk: back off and shuffle to
+        the side (relative to the camera), alternating sides and stepping a
+        little further each try, then let the steering re-aim."""
+        self.release_all()
+        self._wasd_keys = set()
+        self._stuck_tries += 1
+        side = "D" if self._stuck_tries % 2 else "A"
+        self.note(f"stuck at {pos[0]:.0f},{pos[1]:.0f} - backing off ({side})")
+        self.key("S", True)
+        self.key(side, True)
+        time.sleep(min(0.4 + 0.2 * self._stuck_tries, 1.2))
+        self.key("S", False)
+        self.key(side, False)
+        self._wasd_pos0 = None  # measure cam0 afresh after the shuffle
+        self._stuck_pos, self._stuck_t = list(pos), time.monotonic()
+
     def _wanted_near(self, pos):
         """Position of the nearest wanted monster within HUNT_DETOUR of pos, or
         None (used to divert off a path to a monster, then carry on)."""
@@ -1454,6 +1479,15 @@ class GeoWalker:
                 elif self._diverting:
                     self._diverting, self._divert_goal = False, None
                     goal, path = (route[0] if route else goal), None
+            # Stuck on a path/WASD walk: pinned against something and not moving
+            # toward the goal (the wall sensor stopped us but there's no way on
+            # along the trail). Back off and shuffle clear, then re-aim.
+            if (self.path_mode or self.wasd) and goal is not None and self.can_act():
+                if self._stuck_pos is None or math.dist(pos, self._stuck_pos) > STUCK_MOVE:
+                    self._stuck_pos, self._stuck_t, self._stuck_tries = list(pos), now, 0
+                elif now - self._stuck_t > STUCK_SECS:
+                    self._unstick(pos)
+                    continue
             # Walking on a guess for too long (/loc not read, or not believed).
             if "W" in self.held and now - good_t > LOC_LOST + (ODO_LOC_EVERY if scale_now() else 0):
                 if not reread(f"no /loc for {now - good_t:.0f} s"):
