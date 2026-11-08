@@ -83,6 +83,7 @@ ATTACK_RANGE = 100  # world units: this close to a wanted monster, select and at
 TARGET_TRIES = 3    # presses of the target key to land on a wanted monster (cycling the nearest few)
 TARGET_SETTLE = 0.12  # seconds after the target key before memory shows the new selection
 ATTACK_EVERY = 1.0  # seconds between attack attempts (don't spam the hotbar key)
+REENGAGE_EVERY = 1.5  # seconds between re-pressing attack during a fight (a buff/potion can interrupt it)
 STUCK_SECS = 2.5   # seconds not moving toward the goal on a path/WASD walk before we unstick
 STUCK_MOVE = 24    # world units of movement that counts as "still going" (resets the stuck timer)
 TRAIL_CLEARANCE = 8  # cells (128 units) a generated trail keeps from walls (wider than a plain path)
@@ -887,6 +888,7 @@ class GeoWalker:
         self.target_key = target_key   # virtual-key code, or None (don't select)
         self.attack_key = attack_key   # virtual-key code, or None (don't attack)
         self._attack_t = 0.0        # when we last pressed the attack key
+        self._reengage_t = 0.0      # when we last re-pressed attack during a fight
         self._geo_region = None     # region the geodata-present check was last run for
         self._geo_here = False      # is there geodata for where we are (the wall sensor needs it)
         self._stuck_pos = None      # where we last made real headway (to notice being pinned)
@@ -1011,6 +1013,34 @@ class GeoWalker:
             if not self.target_key:     # no select key: nothing to cycle
                 break
 
+    def _tend_fight(self):
+        """While we're paused fighting one of our own wanted monsters: keep the
+        attack going (an auto-buff or potion can interrupt it) and, when the
+        target dies (HP 0 in memory), press Esc so we don't sit on the corpse
+        until it despawns. Only touches targets we engaged - a type we want."""
+        if not (self.fight_pause and self.attack_key and self.wanted_types
+                and self.reader is not None):
+            return
+        if user32.GetForegroundWindow() != self.game or self.busy():
+            return
+        try:
+            if not self.reader.has_target():
+                return
+            dead = self.reader.target_dead()   # True / False / None (can't tell)
+            ttype = self.reader.target_type()  # may be cleared (0) on a corpse
+        except Exception:
+            return
+        if dead:
+            self._press_vk(VK_ESCAPE)       # drop the dead body (don't sit on it)
+            self._reengage_t = 0.0
+            self.note("target dead - Esc to clear it")
+            return
+        if ttype in self.wanted_types:      # alive and one we pulled: keep swinging
+            now = time.monotonic()
+            if now - self._reengage_t >= REENGAGE_EVERY:
+                self._reengage_t = now
+                self._press_vk(self.attack_key)
+
     def wait_until_free(self):
         """Hold still while there's a fight (or the game isn't in front);
         True if we had to wait (then where we are must be read again)."""
@@ -1030,6 +1060,7 @@ class GeoWalker:
                     return True
             else:
                 free_since = None
+                self._tend_fight()   # keep swinging; Esc off a corpse
             time.sleep(0.2)
 
     def command(self, text):

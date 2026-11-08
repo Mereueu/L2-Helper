@@ -62,6 +62,8 @@ ACTORS_DATA_OFF = 0x38   # ULevel + this = Actors.Data (array of AActor*)
 ACTORS_COUNT_OFF = 0x3C  # ULevel + this = Actors.Count
 ACTOR_CID_OFF = 0x58     # actor + this = creature id (-1 / 0 = not a spawned creature)
 ACTOR_TYPE_OFF = 0x148   # actor + this = NPC template id (the "kind")
+ACTOR_HP_OFF = 0x21c     # actor + this = current HP (float); 0 on a dead body
+ACTOR_MAXHP_OFF = 0x218  # actor + this = max HP (float)
 
 MODULE = "Engine.dll"
 # The exported symbols we need: (our key, name substrings all present in the
@@ -553,6 +555,29 @@ class Reader:
         """The NPC template id ('kind') of the current target, or None."""
         t = self.target()
         return self._i(t + ACTOR_TYPE_OFF) if t else None
+
+    def _f(self, addr):
+        b = self.read(addr, 4)
+        return struct.unpack("<f", b)[0] if b else None
+
+    def target_hp(self):
+        """(current, max) HP of the current target as floats, or None."""
+        t = self.target()
+        if not t:
+            return None
+        cur = self._f(t + ACTOR_HP_OFF)
+        if cur is None:
+            return None
+        return (cur, self._f(t + ACTOR_MAXHP_OFF))
+
+    def target_dead(self):
+        """True if the current target is a corpse (no HP left), False if it
+        still has HP, None if it can't be read. A live creature always has
+        current HP > 0; a dead body (and a cleared object) reads 0 here."""
+        hp = self.target_hp()
+        if hp is None:
+            return None
+        return hp[0] <= 0.0
 
     # -- the level's actor list (what's nearby)
     def _i(self, addr):
