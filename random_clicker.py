@@ -527,8 +527,10 @@ clicker_state = ClickerState()
 current_target = LatestValue()  # latest target name (OCR), or None if no target
 # The current target read straight from memory (no OCR): None = memory isn't
 # driving the display (fall back to OCR), {"id": None} = memory on, no target,
-# {"id": <template id>, "hp": 0..1 or None} = a target. Monster names come from
-# a template-id list the user supplies; until then we show the id.
+# {"id": <template id>, "dead": bool} = a target. Monster names come from a
+# template-id list the user supplies; until then we show the id. (We don't show
+# an HP %: with a one-shotting character the max-HP field couldn't be pinned
+# down reliably, and current HP is only non-zero for a split second.)
 target_mem = LatestValue()
 TARGET_MEM_INTERVAL = 0.4
 ocr_status = LatestValue()  # None while starting, "on", or why OCR is off
@@ -1171,9 +1173,8 @@ def target_memory_loop(stop_event):
             if reader is None:
                 target_mem.set(None)  # no memory: let OCR drive the display
             elif reader.has_target():
-                hp = reader.target_hp()
-                frac = (hp[0] / hp[1]) if hp and hp[1] else None
-                target_mem.set({"id": reader.target_type(), "hp": frac})
+                target_mem.set({"id": reader.target_type(),
+                                "dead": bool(reader.target_dead())})
             else:
                 target_mem.set({"id": None})  # memory on, nothing selected
         except Exception:
@@ -6467,9 +6468,9 @@ class Overlay:
         mem = target_mem.get()
         if mem is not None:  # memory is driving the target display (no OCR needed)
             if mem.get("id"):
-                hp = mem.get("hp")
-                pct = f"   {hp * 100:.0f}%" if hp is not None else ""
-                self._set("Target", f"ID {mem['id']}{pct}", self.GOLD)
+                dead = "   (dead)" if mem.get("dead") else ""
+                self._set("Target", f"ID {mem['id']}{dead}",
+                          self.DIM if mem.get("dead") else self.GOLD)
             else:
                 self._set("Target", "none", self.DIM)
         else:
