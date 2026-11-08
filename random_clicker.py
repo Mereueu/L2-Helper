@@ -531,6 +531,38 @@ current_target = LatestValue()  # latest target name (OCR), or None if no target
 # from a template-id list the user supplies later.
 target_mem = LatestValue()
 TARGET_MEM_INTERVAL = 0.4
+# Watchlist of players to warn about, by object id (cid, read from memory) ->
+# name (typed by the user while targeting them). Memory has no readable player
+# name, but the cid is reliable, so the user names each cid once.
+watched_players = {}            # {cid(str): name}
+nearby_watched = LatestValue()  # [(name, dist)] of watched players currently in range, or None
+watch_warn_dist = LatestValue()  # world units: warn when a watched player is this close
+WATCH_WARN_DEFAULT = 1500.0
+PLAYER_WATCH_INTERVAL = 2.0     # seconds between scans for watched players
+WATCH_PLAYERS_PATH = os.path.join(SCRIPT_DIR, "watch_players.json")
+
+
+def _load_watched():
+    try:
+        with open(WATCH_PLAYERS_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        watched_players.clear()
+        watched_players.update({str(k): str(v) for k, v in d.get("players", {}).items()})
+        watch_warn_dist.set(float(d.get("warn_dist", WATCH_WARN_DEFAULT)))
+    except Exception:
+        watch_warn_dist.set(WATCH_WARN_DEFAULT)
+
+
+def _save_watched():
+    try:
+        with open(WATCH_PLAYERS_PATH, "w", encoding="utf-8") as f:
+            json.dump({"players": watched_players,
+                       "warn_dist": watch_warn_dist.get() or WATCH_WARN_DEFAULT}, f, indent=1)
+    except Exception as e:
+        print(f"WATCH: couldn't save the watchlist: {e}")
+
+
+_load_watched()
 ocr_status = LatestValue()  # None while starting, "on", or why OCR is off
 last_screenshot_time = LatestValue()  # time.monotonic() of the last saved screenshot
 overlay_rects = LatestValue()  # [(x, y, width, height)] of the overlay windows on screen
@@ -1177,6 +1209,53 @@ def target_memory_loop(stop_event):
         except Exception:
             target_mem.set(None)
         stop_event.wait(TARGET_MEM_INTERVAL)
+
+
+def player_watch_loop(stop_event):
+    """Scan nearby players from memory and warn (beep + alert) when one on the
+    watchlist (by cid) is within the warn distance. Names come from the user's
+    cid->name list, not from memory/OCR."""
+    import winsound
+    were_near = set()
+    while not stop_event.is_set():
+        try:
+            front = user32.GetForegroundWindow()
+            reader = _mem_reader_for(_window_pid(front)) if front in game_windows() else None
+            if reader is None or not watched_players:
+                nearby_watched.set(None if reader is None else [])
+            else:
+                radius = watch_warn_dist.get() or WATCH_WARN_DEFAULT
+                near = reader.players_near(radius=radius)
+                hits = [(watched_players[str(info["cid"])], d)
+                        for d, info in near if str(info["cid"]) in watched_players]
+                hits.sort(key=lambda t: t[1])
+                nearby_watched.set(hits)
+                now_near = {name for name, _ in hits}
+                for name, d in hits:  # beep once when a watched player newly arrives
+                    if name not in were_near:
+                        print(f"WATCH: {name} is {d:.0f} units away!")
+                        try:
+                            winsound.Beep(880, 250)
+                        except Exception:
+                            pass
+                were_near = now_near
+        except Exception:
+            pass
+        stop_event.wait(PLAYER_WATCH_INTERVAL)
+
+
+def watch_add_target():
+    """Read the currently targeted player's cid from memory. Returns (cid, dist)
+    or None if the target isn't a player / memory is off."""
+    try:
+        front = user32.GetForegroundWindow()
+        reader = _mem_reader_for(_window_pid(front)) if front in game_windows() else None
+        if reader is None:
+            return None
+        tp = reader.target_player()
+        return (tp["cid"], tp["dist"]) if tp else None
+    except Exception:
+        return None
 
 
 def start_background(target, name):
@@ -4026,6 +4105,144 @@ class ZoneWindow:
         self._on_close()
 
 
+class WatchWindow:
+    """WATCH window: a list of players (by object id read from memory) to be
+    warned about when they come near. Target a player, type their name, Add -
+    the helper beeps and shows a red banner when a listed player is close."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Watch")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("watch", OVERLAY_SCALE))
+        self._shown = None
+        self._build()
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        self._refresh()
+
+    def _build(self):
+        o, top = self._o, self.window
+        o._header(top, "Watch Players", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        tk.Label(body, text="Target a player, type their name, Add. You're warned (beep + "
+                            "red banner) when a listed player comes within the warn distance.",
+                 bg=o.BG, fg=o.LABEL, font=o._font(8), wraplength=o._px(290),
+                 justify="left").pack(anchor="w")
+        self._tgt = tk.Label(body, text="", bg=o.BG, fg=o.DIM, font=o._font(8))
+        self._tgt.pack(anchor="w", pady=(o._px(4), 0))
+        addrow = tk.Frame(body, bg=o.BG)
+        addrow.pack(fill="x", pady=(o._px(2), 0))
+        tk.Label(addrow, text="Name", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(
+            side="left", padx=(0, o._px(4)))
+        self._name = tk.Entry(addrow, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
+                              font=o._font(9), width=13, highlightthickness=1,
+                              highlightbackground=o.FIELD_BORDER)
+        self._name.pack(side="left", fill="x", expand=True, padx=(0, o._px(6)))
+        o._button(addrow, "Add", self._add).pack(side="left")
+        drow = tk.Frame(body, bg=o.BG)
+        drow.pack(fill="x", pady=(o._px(4), 0))
+        tk.Label(drow, text="Warn distance", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(
+            side="left", padx=(0, o._px(4)))
+        self._dist = tk.Entry(drow, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
+                             font=o._font(9), width=7, highlightthickness=1,
+                             highlightbackground=o.FIELD_BORDER)
+        self._dist.insert(0, f"{(watch_warn_dist.get() or WATCH_WARN_DEFAULT):.0f}")
+        self._dist.pack(side="left", padx=(0, o._px(4)))
+        tk.Label(drow, text="units", bg=o.BG, fg=o.DIM, font=o._font(8)).pack(side="left")
+        self._dist.bind("<FocusOut>", lambda _ev: self._save_dist())
+        self._dist.bind("<Return>", lambda _ev: self._save_dist())
+        self._rows = tk.Frame(body, bg=o.FIELD, padx=o._px(8), pady=o._px(6),
+                              highlightthickness=1, highlightbackground=o.FIELD_BORDER)
+        self._rows.pack(fill="x", pady=(o._px(6), 0))
+        self._rows.columnconfigure(0, weight=1)
+        self._near = tk.Label(body, text="", bg=o.BG, fg=o.DIM, font=o._font(8),
+                              wraplength=o._px(290), justify="left")
+        self._near.pack(anchor="w", pady=(o._px(4), 0))
+        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
+        o._button(buttons, "Done", self.close).pack(fill="x")
+
+    def _add(self):
+        name = self._name.get().strip()
+        if not name:
+            self._tgt.configure(text="type a name first", fg=self._o.RED); return
+        got = watch_add_target()
+        if not got:
+            self._tgt.configure(text="no player targeted (or memory off)", fg=self._o.RED); return
+        watched_players[str(got[0])] = name
+        _save_watched()
+        self._name.delete(0, "end")
+        self._shown = None
+
+    def _save_dist(self):
+        try:
+            watch_warn_dist.set(max(0.0, float(self._dist.get())))
+            _save_watched()
+        except ValueError:
+            self._dist.delete(0, "end")
+            self._dist.insert(0, f"{(watch_warn_dist.get() or WATCH_WARN_DEFAULT):.0f}")
+
+    def _remove(self, cid):
+        watched_players.pop(cid, None)
+        _save_watched()
+        self._shown = None
+
+    def _rebuild_rows(self):
+        for w in self._rows.winfo_children():
+            w.destroy()
+        th = self._o
+        if not watched_players:
+            tk.Label(self._rows, text="no players watched yet", bg=th.FIELD, fg=th.DIM,
+                     font=th._font(9)).grid(row=0, column=0, sticky="w")
+            return
+        for i, (cid, name) in enumerate(sorted(watched_players.items(), key=lambda kv: kv[1].lower())):
+            tk.Label(self._rows, text=name, bg=th.FIELD, fg=th.TEXT, font=th._font(9),
+                     anchor="w", width=18).grid(row=i, column=0, sticky="we")
+            th._button(self._rows, "Remove", lambda c=cid: self._remove(c)).grid(
+                row=i, column=1, pady=th._px(2))
+
+    def _refresh(self):
+        if not self.window.winfo_exists():
+            return
+        th = self._o
+        got = watch_add_target()
+        if got:
+            self._tgt.configure(text=f"targeted player id {got[0]}  ({got[1]:.0f}u away)", fg=th.TEXT)
+        else:
+            self._tgt.configure(text="no player targeted", fg=th.DIM)
+        key = tuple(sorted(watched_players.items()))
+        if key != self._shown:
+            self._shown = key
+            self._rebuild_rows()
+        near = nearby_watched.get()
+        if near:
+            self._near.configure(text="NEAR NOW: " + ", ".join(f"{n} {d:.0f}u" for n, d in near), fg=th.RED)
+        else:
+            self._near.configure(text="none near", fg=th.DIM)
+        self.window.after(500, self._refresh)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        self.window.destroy()
+        self._on_close()
+
+
 class SpamEditor:
     """SPAMEDIT window: the SPAM_SLOTS keys SPAM presses in order (one
     character, or F1-F12; empty = skipped) and the time between presses.
@@ -6304,7 +6521,8 @@ class Overlay:
         self._mirror_button = self._button(mirroring, "Mirror", self.toggle_mirror)
         self._mirror_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._button(mirroring, "MirrorEdit", self.open_mirror_editor).pack(
-            side="left", fill="x", expand=True)
+            side="left", fill="x", expand=True, padx=(0, gap))
+        self._button(mirroring, "Watch", self.open_watch).pack(side="left", fill="x", expand=True)
         self._roam_button = self._button(extras, "Auto-roam", auto_roam)
         if SHOW_AUTO_ROAM:
             self._roam_button.pack(side="left", fill="x", expand=True, padx=(gap, 0))
@@ -6447,6 +6665,16 @@ class Overlay:
     def _zone_closed(self):
         self._zone_window = None
 
+    def open_watch(self):
+        """WATCH button: a list of players (by cid) to be warned about near you."""
+        if getattr(self, "_watch_window", None):
+            self._watch_window.lift()
+        else:
+            self._watch_window = WatchWindow(self, on_close=self._watch_closed)
+
+    def _watch_closed(self):
+        self._watch_window = None
+
     def toggle_instances(self):
         """MULTIBAR button: open or close the game previews sidebar."""
         if self._instances:
@@ -6467,8 +6695,14 @@ class Overlay:
                   self.GREEN if active else self.RED)
         self._set("Clicks", str(clicks))
 
+        # A watched player nearby takes over the banner as a red warning.
+        watched = nearby_watched.get()
         mem = target_mem.get()
-        if mem is not None:  # memory is driving the target display (no OCR needed)
+        if watched:
+            nearest = watched[0]
+            extra = f" +{len(watched)-1}" if len(watched) > 1 else ""
+            self._set("Target", f"⚠ {nearest[0]} {nearest[1]:.0f}u{extra}", self.RED)
+        elif mem is not None:  # memory is driving the target display (no OCR needed)
             if mem.get("id"):
                 self._set("Target", f"ID {mem['id']}", self.GOLD)
             else:
@@ -6537,7 +6771,7 @@ class Overlay:
         for window in (self._names_editor, self._scan_window, self._instances,
                        self._spam_editor, self._mirror_editor, self._phone_window,
                        getattr(self, "_spots_window", None), getattr(self, "_paths_window", None),
-                       getattr(self, "_zone_window", None)):
+                       getattr(self, "_zone_window", None), getattr(self, "_watch_window", None)):
             if window:
                 rects.append(window.rect())
         overlay_rects.set(rects)
@@ -8763,6 +8997,7 @@ def main():
         start_background(screenshot_loop, "screenshots"),
         start_background(target_ocr_loop, "target-ocr"),
         start_background(target_memory_loop, "target-memory"),
+        start_background(player_watch_loop, "player-watch"),
         start_background(spam_loop, "spam"),
         start_background(mirror_loop, "mirror"),
         start_background(mirror_ress_loop, "mirror-ress"),

@@ -657,6 +657,48 @@ class Reader:
         out.sort(key=lambda t: t[0])
         return out
 
+    def target_player(self):
+        """If the current target is another player: {cid, dist} (its object id and
+        distance from us). None if there's no target or it isn't a player."""
+        t = self.target()
+        me = self.character()
+        if not t or not me:
+            return None
+        if self.read_ptr(t) != self.read_ptr(me):  # different class = not a player
+            return None
+        b = self.read(t + self.pos_off, 12)
+        loc = self.location()
+        dist = math.dist(struct.unpack("<fff", b)[:2], loc[:2]) if (b and loc) else None
+        return {"cid": self._i(t + ACTOR_CID_OFF), "dist": dist}
+
+    def players_near(self, radius=None):
+        """Other player characters near me, nearest first, as [(distance, info)].
+        A player is an actor whose class pointer (the vtable at offset 0) matches
+        our own character's - monsters and NPCs have a different class. `radius`:
+        keep only those within this many world units."""
+        me = self.character()
+        if not me:
+            return []
+        my_class = self.read_ptr(me)
+        loc = self.location()
+        if not my_class or not loc:
+            return []
+        here = loc[:2]
+        out = []
+        for a in self.actors():
+            if a == me or self.read_ptr(a) != my_class:
+                continue  # self, or not a player (different class)
+            b = self.read(a + self.pos_off, 12)
+            if not b:
+                continue
+            p = struct.unpack("<fff", b)
+            d = math.dist(p[:2], here)
+            if radius is not None and d > radius:
+                continue
+            out.append((d, {"addr": a, "cid": self._i(a + ACTOR_CID_OFF), "pos": p}))
+        out.sort(key=lambda t: t[0])
+        return out
+
 
 def setup(name=None, pid=None):
     """Open the game for `name` (or an explicit `pid`) and work everything
