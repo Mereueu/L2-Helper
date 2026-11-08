@@ -524,7 +524,13 @@ class ClickerState:
 
 
 clicker_state = ClickerState()
-current_target = LatestValue()  # latest target name, or None if no target
+current_target = LatestValue()  # latest target name (OCR), or None if no target
+# The current target read straight from memory (no OCR): None = memory isn't
+# driving the display (fall back to OCR), {"id": None} = memory on, no target,
+# {"id": <template id>, "hp": 0..1 or None} = a target. Monster names come from
+# a template-id list the user supplies; until then we show the id.
+target_mem = LatestValue()
+TARGET_MEM_INTERVAL = 0.4
 ocr_status = LatestValue()  # None while starting, "on", or why OCR is off
 last_screenshot_time = LatestValue()  # time.monotonic() of the last saved screenshot
 overlay_rects = LatestValue()  # [(x, y, width, height)] of the overlay windows on screen
@@ -1126,6 +1132,53 @@ def target_ocr_loop(stop_event):
     """Read the target name from the screen every TARGET_OCR_INTERVAL_SECONDS
     into current_target, until stop_event is set."""
     asyncio.run(_target_ocr_async(stop_event))
+
+
+_mem_readers = {}  # game pid -> l2_reader.Reader (or False if it couldn't open)
+
+
+def _mem_reader_for(pid):
+    """A memory reader for game process `pid`, opened once and reused. None if
+    it can't be opened (e.g. not running as administrator)."""
+    if pid in _mem_readers:
+        return _mem_readers[pid] or None
+    try:
+        tools = os.path.join(SCRIPT_DIR, "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        import l2_reader
+        reader = l2_reader.Reader(pid)
+        reader.open()
+        reader.setup()
+        _mem_readers[pid] = reader
+        print(f"TARGET: reading the target from memory for process {pid}.")
+        return reader
+    except Exception as e:
+        _mem_readers[pid] = False
+        print(f"TARGET: can't read the target from memory for process {pid} "
+              f"({e}) - the display falls back to OCR.")
+        return None
+
+
+def target_memory_loop(stop_event):
+    """Poll the current target's template id and HP straight from memory (no
+    OCR) into target_mem, for the Target display. OCR keeps running for the
+    player-name features (Party Ress, Retaliate)."""
+    while not stop_event.is_set():
+        try:
+            front = user32.GetForegroundWindow()
+            reader = _mem_reader_for(_window_pid(front)) if front in game_windows() else None
+            if reader is None:
+                target_mem.set(None)  # no memory: let OCR drive the display
+            elif reader.has_target():
+                hp = reader.target_hp()
+                frac = (hp[0] / hp[1]) if hp and hp[1] else None
+                target_mem.set({"id": reader.target_type(), "hp": frac})
+            else:
+                target_mem.set({"id": None})  # memory on, nothing selected
+        except Exception:
+            target_mem.set(None)
+        stop_event.wait(TARGET_MEM_INTERVAL)
 
 
 def start_background(target, name):
@@ -2265,6 +2318,7 @@ geowalk_mode = LatestValue()  # "explore" (AUTO WALK), "patrol" (PATROL) or "pat
 geowalk_path = LatestValue()  # the recorded path's (x, y, z) points, while WALK PATH is on
 geowalk_path_name = LatestValue()  # its name (for messages / the Paths window)
 geowalk_zone_radius = LatestValue()  # world-unit radius, while HUNT ZONE is on
+geowalk_status = LatestValue()  # the walker's latest note (shown as a live status line)
 zone_radius_value = LatestValue()  # last radius typed in the Hunt Zone window
 zone_radius_value.set(800.0)
 wanted_types = set()  # NPC template ids the hunt zone goes for (empty = any); shared with the walker
@@ -2554,6 +2608,12 @@ def geowalk_loop(stop_event):
                  else "HUNT ZONE" if zone_mode else "AUTO WALK")
         vitals = LatestValue()
 
+        def note(text, label=label):  # print, and publish as the live status line
+            geowalk_status.set(text)
+            print(f"{label}: {text}")
+
+        geowalk_status.set("starting…")
+
         def read_vitals():  # HP and the attack icon, about once a second
             while not quit_walk.wait(GEOWALK_VITALS_SECONDS):
                 if user32.GetForegroundWindow() != game:
@@ -2571,7 +2631,7 @@ def geowalk_loop(stop_event):
             # The helper using the keyboard (not a target: it walks on
             # through Auto Hunt's fights).
             busy=lambda: overlay_input_open() or scan_running.is_set(),
-            note=lambda text, label=label: print(f"{label}: {text}"),
+            note=note,
             folder=GEOWALK_FOLDER, typing_lock=_typing_lock,
             stops=[(s["x"], s["y"], s.get("z")) for s in walk_spots.get() if s] if patrolling else None,
             path=geowalk_path.get() if path_mode else None,
@@ -2586,6 +2646,7 @@ def geowalk_loop(stop_event):
             show_tip=lambda xy: minimap_dot.set((xy[0], xy[1], time.monotonic())))
         walker.run()
         geowalk_on.clear()
+        geowalk_status.set("")
 
 
 def _roam_can_move():
@@ -6174,6 +6235,13 @@ class Overlay:
                              anchor="e", font=self._font(9))
             value.grid(row=row, column=1, sticky="e", pady=self._px(1))
             self._values[name] = value
+        # A live status line: what the walker (Auto Walk / Patrol / Paths /
+        # Zone) is doing right now - walking, diverting, attacking, Esc off a
+        # corpse, waiting for a fight. Blank when nothing is walking.
+        self._status_label = tk.Label(outer, text="", bg=self.BG, fg=self.DIM,
+                                      font=self._font(8), anchor="w", justify="left",
+                                      wraplength=self._px(300))
+        self._status_label.pack(fill="x", padx=(self._px(12) + 1, 0), pady=(self._px(4), 0))
 
     def _build_buttons(self):
         gap = self._px(4)
@@ -6396,14 +6464,23 @@ class Overlay:
                   self.GREEN if active else self.RED)
         self._set("Clicks", str(clicks))
 
-        status = ocr_status.get()
-        if status is None:
-            self._set("Target", "starting…", self.DIM)
-        elif status != "on":
-            self._set("Target", f"OCR {status}", self.RED)
+        mem = target_mem.get()
+        if mem is not None:  # memory is driving the target display (no OCR needed)
+            if mem.get("id"):
+                hp = mem.get("hp")
+                pct = f"   {hp * 100:.0f}%" if hp is not None else ""
+                self._set("Target", f"ID {mem['id']}{pct}", self.GOLD)
+            else:
+                self._set("Target", "none", self.DIM)
         else:
-            target = current_target.get()
-            self._set("Target", target or "none", self.GOLD if target else self.DIM)
+            status = ocr_status.get()
+            if status is None:
+                self._set("Target", "starting…", self.DIM)
+            elif status != "on":
+                self._set("Target", f"OCR {status}", self.RED)
+            else:
+                target = current_target.get()
+                self._set("Target", target or "none", self.GOLD if target else self.DIM)
 
         shot = last_screenshot_time.get()
         if shot is None:
@@ -6448,6 +6525,10 @@ class Overlay:
         self._instances_button.configure(fg=self.GOLD if self._instances else self.TEXT)
         self._toggle_button.configure(
             text="❚❚  Pause" if active else "▶  Start")
+        if geowalk_on.is_set():
+            self._status_label.configure(text=f"● {geowalk_status.get() or '…'}", fg=self.TEXT)
+        else:
+            self._status_label.configure(text="")
 
         root = self.root
         rects = [(root.winfo_rootx(), root.winfo_rooty(),
@@ -8680,6 +8761,7 @@ def main():
         start_background(clicker_loop, "clicker"),
         start_background(screenshot_loop, "screenshots"),
         start_background(target_ocr_loop, "target-ocr"),
+        start_background(target_memory_loop, "target-memory"),
         start_background(spam_loop, "spam"),
         start_background(mirror_loop, "mirror"),
         start_background(mirror_ress_loop, "mirror-ress"),
