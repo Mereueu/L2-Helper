@@ -79,6 +79,10 @@ WASD_COMBOS = [(0.0, ("W",)), (45.0, ("W", "A")), (90.0, ("A",)), (135.0, ("S", 
 WASD_LEARN_MOVE = 24  # world units moved before the observed heading is trusted to update cam0
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
 HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
+ATTACK_RANGE = 100  # world units: this close to a wanted monster, select and attack it
+TARGET_TRIES = 3    # presses of the target key to land on a wanted monster (cycling the nearest few)
+TARGET_SETTLE = 0.12  # seconds after the target key before memory shows the new selection
+ATTACK_EVERY = 1.0  # seconds between attack attempts (don't spam the hotbar key)
 STUCK_SECS = 2.5   # seconds not moving toward the goal on a path/WASD walk before we unstick
 STUCK_MOVE = 24    # world units of movement that counts as "still going" (resets the stuck timer)
 TRAIL_CLEARANCE = 8  # cells (128 units) a generated trail keeps from walls (wider than a plain path)
@@ -822,7 +826,7 @@ class GeoWalker:
                  folder=None, goal=None, typing_lock=None, stops=None, loop=False, path=None,
                  wasd=False, fight_pause=False, fighting=None, zone_center=None, zone_radius=None,
                  wanted_types=None, vitals=lambda: None, show_tip=lambda xy: None, dot=None,
-                 record=False, see=False):
+                 record=False, see=False, target_key=None, attack_key=None):
         self.game, self.stop, self.busy = game, stop, busy
         self.record = record  # keep pictures + what we knew, for teaching l2_seeing
         self.rec = None
@@ -877,6 +881,12 @@ class GeoWalker:
         self._diverting = False     # on a path, currently heading to a wanted monster
         self._divert_goal = None    # that monster's position
         self._wanted_t = 0.0        # when we last scanned for wanted monsters
+        # Attack a wanted monster once we're right next to it: target_key selects
+        # the nearest (an action-bar slot you configure), attack_key swings. We
+        # confirm from memory the selection is a wanted type before attacking.
+        self.target_key = target_key   # virtual-key code, or None (don't select)
+        self.attack_key = attack_key   # virtual-key code, or None (don't attack)
+        self._attack_t = 0.0        # when we last pressed the attack key
         self._geo_region = None     # region the geodata-present check was last run for
         self._geo_here = False      # is there geodata for where we are (the wall sensor needs it)
         self._stuck_pos = None      # where we last made real headway (to notice being pinned)
@@ -951,6 +961,55 @@ class GeoWalker:
     def can_act(self):
         """The game in front and nothing else going on (no fight, no typing)."""
         return user32.GetForegroundWindow() == self.game and not self.busy() and not self._in_fight()
+
+    def _press_vk(self, vk):
+        """Tap a virtual-key once (down then up)."""
+        r.send_inputs([r.key_event(vk)])
+        time.sleep(0.03)
+        r.send_inputs([r.key_event(vk, up=True)])
+
+    def _engage_wanted(self, pos):
+        """Right next to a wanted monster: select it with the configured target
+        key, confirm from memory the selection really is a wanted type, then
+        press the attack key. Read-only memory, so we can't set the target - we
+        press the game's own keys and verify. Fight-pause then waits out the
+        kill and the walk carries on."""
+        if not (self.attack_key and self.wanted_types and self.reader is not None):
+            return
+        if not self.can_act():          # game must be in front and no fight yet
+            return
+        now = time.monotonic()
+        if now - self._attack_t < ATTACK_EVERY:  # don't scan or swing more than once a second
+            return
+        self._attack_t = now
+        try:
+            near = self.reader.nearby(origin=tuple(pos[:2]), radius=ATTACK_RANGE,
+                                      types=self.wanted_types)
+        except Exception:
+            near = []
+        if not near:
+            return
+        # Already locked onto a wanted monster: just keep swinging.
+        try:
+            if self.reader.has_target() and self.reader.target_type() in self.wanted_types:
+                self._press_vk(self.attack_key)
+                return
+        except Exception:
+            pass
+        # Select the nearest and check it's wanted; cycle the nearest few if not.
+        for _ in range(TARGET_TRIES):
+            if self.target_key:
+                self._press_vk(self.target_key)
+                time.sleep(TARGET_SETTLE)
+            try:
+                if self.reader.has_target() and self.reader.target_type() in self.wanted_types:
+                    self._press_vk(self.attack_key)
+                    self.note(f"attacking a wanted monster (type {self.reader.target_type()})")
+                    return
+            except Exception:
+                break
+            if not self.target_key:     # no select key: nothing to cycle
+                break
 
     def wait_until_free(self):
         """Hold still while there's a fight (or the game isn't in front);
@@ -1505,6 +1564,10 @@ class GeoWalker:
                 elif self._diverting:
                     self._diverting, self._divert_goal = False, None
                     goal, path = (route[0] if route else goal), None
+            # Close to a wanted monster (on a path or in a hunt zone): target it
+            # and attack - don't rely on the game's Auto Hunt grabbing any mob.
+            if (self.path_mode or self.zone_mode) and self.wanted_types and self.attack_key:
+                self._engage_wanted(pos)
             # Stuck on a path/WASD walk: pinned against something and not moving
             # toward the goal (the wall sensor stopped us but there's no way on
             # along the trail). Back off and shuffle clear, then re-aim.

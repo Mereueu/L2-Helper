@@ -2268,6 +2268,35 @@ geowalk_zone_radius = LatestValue()  # world-unit radius, while HUNT ZONE is on
 zone_radius_value = LatestValue()  # last radius typed in the Hunt Zone window
 zone_radius_value.set(800.0)
 wanted_types = set()  # NPC template ids the hunt zone goes for (empty = any); shared with the walker
+# Keys (action-bar slots you configure in game) to select the nearest target
+# and to attack it, when the walker gets right next to a wanted monster. Stored
+# as typed ("1", "q", "F1"); turned into virtual-key codes when the walk starts.
+hunt_target_key = LatestValue()
+hunt_attack_key = LatestValue()
+HUNT_KEYS_PATH = os.path.join(SCRIPT_DIR, "hunt_keys.json")
+
+
+def _load_hunt_keys():
+    try:
+        with open(HUNT_KEYS_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        hunt_target_key.set(str(d.get("target", "")))
+        hunt_attack_key.set(str(d.get("attack", "")))
+    except Exception:
+        hunt_target_key.set("")
+        hunt_attack_key.set("")
+
+
+def _save_hunt_keys():
+    try:
+        with open(HUNT_KEYS_PATH, "w", encoding="utf-8") as f:
+            json.dump({"target": hunt_target_key.get() or "",
+                       "attack": hunt_attack_key.get() or ""}, f)
+    except Exception as e:
+        print(f"PATHS: couldn't save the hunt keys: {e}")
+
+
+_load_hunt_keys()
 recording_path = threading.Event()  # set while RECORD PATH is recording a trail
 wasd_steer = threading.Event()  # steer recorded-path walks with the keyboard only (no mouse turns)
 pause_for_fights = threading.Event()  # pause a walk while Auto Hunt fights a monster, then carry on
@@ -2546,6 +2575,8 @@ def geowalk_loop(stop_event):
             wasd=zone_mode or patrolling or (path_mode and wasd_steer.is_set()),  # zone & patrol always WASD
             fight_pause=pause_for_fights.is_set(), fighting=lambda: bool(current_target.get()),
             loop=patrolling or path_mode, vitals=vitals.get, record=not path_mode, see=not path_mode,
+            target_key=spam_key_vk(hunt_target_key.get() or ""),
+            attack_key=spam_key_vk(hunt_attack_key.get() or ""),
             show_tip=lambda xy: minimap_dot.set((xy[0], xy[1], time.monotonic())))
         walker.run()
         geowalk_on.clear()
@@ -3703,6 +3734,32 @@ class PathsWindow:
         o._button(wrow, "Clear", lambda: clear_wanted_types()).pack(side="left", padx=(0, o._px(6)))
         self._wanted = tk.Label(wrow, text="", bg=o.BG, fg=o.GOLD, font=o._font(8))
         self._wanted.pack(side="left")
+        # Attack-when-next-to-it: which action-bar key selects the nearest
+        # target, and which attacks it. Confirmed against memory before swinging.
+        krow = tk.Frame(body, bg=o.BG)
+        krow.pack(fill="x", pady=(o._px(4), 0))
+        tk.Label(krow, text="Target key", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(
+            side="left", padx=(0, o._px(4)))
+        self._target_key = tk.Entry(krow, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
+                                    font=o._font(9), width=4, highlightthickness=1,
+                                    highlightbackground=o.FIELD_BORDER, justify="center")
+        self._target_key.insert(0, hunt_target_key.get() or "")
+        self._target_key.pack(side="left", padx=(0, o._px(10)))
+        tk.Label(krow, text="Attack key", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(
+            side="left", padx=(0, o._px(4)))
+        self._attack_key = tk.Entry(krow, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
+                                    font=o._font(9), width=4, highlightthickness=1,
+                                    highlightbackground=o.FIELD_BORDER, justify="center")
+        self._attack_key.insert(0, hunt_attack_key.get() or "")
+        self._attack_key.pack(side="left")
+        for e in (self._target_key, self._attack_key):
+            e.bind("<FocusOut>", lambda _ev: self._save_keys())
+            e.bind("<Return>", lambda _ev: self._save_keys())
+        tk.Label(body, text="Leave blank to skip. The character attacks a wanted monster "
+                            "within 100 units: Target key picks the nearest, then Attack key swings "
+                            "(keep Pause for fights on).",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
+                 justify="left").pack(anchor="w", pady=(o._px(2), 0))
         self._rows = tk.Frame(body, bg=o.FIELD, padx=o._px(8), pady=o._px(6),
                               highlightthickness=1, highlightbackground=o.FIELD_BORDER)
         self._rows.pack(fill="x", pady=(o._px(6), 0))
@@ -3723,6 +3780,17 @@ class PathsWindow:
 
     def _toggle_fight(self):
         (pause_for_fights.clear if pause_for_fights.is_set() else pause_for_fights.set)()
+
+    def _save_keys(self):
+        for entry, store, name in ((self._target_key, hunt_target_key, "Target"),
+                                   (self._attack_key, hunt_attack_key, "Attack")):
+            text = entry.get().strip()
+            if text and spam_key_vk(text) is None:
+                print(f"PATHS: {name} key '{text}' isn't a key I can press - cleared.")
+                text = ""
+                entry.delete(0, "end")
+            store.set(text)
+        _save_hunt_keys()
 
     def _rebuild_rows(self, names):
         for w in self._rows.winfo_children():
