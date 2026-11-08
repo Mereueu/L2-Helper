@@ -723,26 +723,59 @@ def record_path(game, stop, note=print, reader=None, esc_stops=False):
 
 
 def _densify(geo, start, points, z0, gap):
-    """Break a polyline (start -> points) into breadcrumbs about `gap` units
-    apart, each with the geodata floor height there (so a generated trail reads
-    like a recorded one)."""
-    out, prev = [], (start[0], start[1])
-    for p in points:
-        d = math.dist(prev, p)
-        n = max(1, int(d // gap))
-        for k in range(1, n + 1):
-            t = k / n
-            x, y = prev[0] + (p[0] - prev[0]) * t, prev[1] + (p[1] - prev[1]) * t
-            zz = z0
+    """Resample the polyline (start -> points) by arc length into breadcrumbs
+    about `gap` units apart, FOLLOWING the polyline's shape (so it tracks the
+    route round walls, not a straight line between far-apart route points), each
+    with the geodata floor height there."""
+    poly = [(float(start[0]), float(start[1]))] + [(float(p[0]), float(p[1])) for p in points]
+    out, z, carry = [], z0, 0.0
+    for a, b in zip(poly, poly[1:]):
+        d = math.dist(a, b)
+        if d < 1e-6:
+            continue
+        ux, uy = (b[0] - a[0]) / d, (b[1] - a[1]) / d
+        s = gap - carry
+        while s <= d:
+            x, y = a[0] + ux * s, a[1] + uy * s
             try:
                 reg = geo.region(x, y)
-                h, _ = reg.layer_at(*reg.cell_of(x, y), z0)
-                zz = h
+                z, _ = reg.layer_at(*reg.cell_of(x, y), z)
             except Exception:
                 pass
-            out.append((x, y, zz))
-        prev = p
+            out.append((x, y, z))
+            s += gap
+        carry = d - (s - gap)
     return out
+
+
+def _refine_leg(geo, a, b, z, clearance):
+    """A fine, clearance-checked point list from a to b. Short legs go straight
+    to the geodata A*; long ones (too big for that) get a coarse l2_route first,
+    then each ~8000-unit chunk of it is re-planned with the fine A* - so the
+    whole leg follows walkable ground and never cuts across a wall."""
+    leg = geo.plan(a, b, z, clearance=clearance)
+    if leg:
+        return leg
+    try:
+        import l2_route
+        pts = l2_route.route(a, b, progress=None)
+    except Exception:
+        pts = None
+    if not pts:
+        return None
+    coarse = [tuple(a[:2])] + [tuple(p[:2]) for p in pts] + [tuple(b[:2])]
+    subs, acc = [coarse[0]], 0.0
+    for i in range(1, len(coarse)):
+        acc += math.dist(coarse[i - 1], coarse[i])
+        if acc >= 8000 or i == len(coarse) - 1:
+            subs.append(coarse[i])
+            acc = 0.0
+    leg, cur = [], subs[0]
+    for sg in subs[1:]:
+        sub = geo.plan(cur, sg, z, clearance=clearance)
+        leg += sub if sub else [sg]  # a chunk the fine A* can't do: straight (rare)
+        cur = sg
+    return leg or None
 
 
 def trail_between(spots, note=print, gap=PATH_RECORD_GAP):
@@ -759,14 +792,7 @@ def trail_between(spots, note=print, gap=PATH_RECORD_GAP):
     trail = [(float(spots[0][0]), float(spots[0][1]), float(z0))]
     for a, b in zip(spots, spots[1:]):
         z = a[2] if len(a) > 2 and a[2] is not None else z0
-        leg = geo.plan((a[0], a[1]), (b[0], b[1]), z, clearance=TRAIL_CLEARANCE)
-        if not leg:
-            try:
-                import l2_route
-                pts = l2_route.route((a[0], a[1]), (b[0], b[1]), progress=None)
-                leg = [p[:2] for p in l2_route.waypoints(pts)] if pts else None
-            except Exception:
-                leg = None
+        leg = _refine_leg(geo, (a[0], a[1]), (b[0], b[1]), z, TRAIL_CLEARANCE)
         if not leg:
             note(f"no geodata path from {a[0]:.0f},{a[1]:.0f} to {b[0]:.0f},{b[1]:.0f}")
             return None
