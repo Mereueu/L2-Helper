@@ -78,6 +78,7 @@ PATH_RECORD_DT = 0.15  # seconds between position samples while recording
 WASD_COMBOS = [(0.0, ("W",)), (45.0, ("W", "A")), (90.0, ("A",)), (135.0, ("S", "A")),
                (180.0, ("S",)), (-135.0, ("S", "D")), (-90.0, ("D",)), (-45.0, ("W", "D"))]
 WASD_LEARN_MOVE = 24  # world units moved before the observed heading is trusted to update cam0
+CLEAN_MIN = 70  # world units/sec: a move at least this fast counts as clean (unobstructed) for calibrating cam0
 FACE_TOL = 22  # degrees: within this of the waypoint we just roll forward; past it we tap the arrows to turn
 BIG_TURN = 70  # degrees off the waypoint beyond which we stop and turn in place (pulsing forward) instead of barreling on
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
@@ -867,12 +868,16 @@ class GeoWalker:
         # Keyboard-only steering (no mouse turns). cam0 is the world angle W
         # walks (the camera's facing), learned from our own motion.
         self.wasd = wasd
-        self.cam0 = None          # the character's heading (map angle W walks), measured from memory motion
+        self.cam0 = None          # the world angle W walks (map deg), calibrated from clean memory moves
         self._wasd_keys = set()   # movement keys held right now
         self._wasd_off = 0.0      # the held combo's offset from cam0 (degrees)
-        self._turn_sign = 1       # which arrow turns which way (learned: flipped if a tap makes it worse)
-        self._turn_err0 = None    # heading error when the current turn began (to check it's helping)
-        self._turn_held = None    # the arrow key held down right now to curve the run (or None)
+        self._wasd_t0 = None      # when the current combo's measured stretch began
+        self._top_speed = 0.0     # fastest move seen (to tell a clean move from a blocked/sliding one)
+        self._calib_i = 0         # which combo we're trying while calibrating cam0
+        self._calib_t = 0.0       # when we last switched calibration combo
+        self._turn_sign = 1       # (unstick) which arrow turns which way
+        self._turn_err0 = None    # (unstick) heading error when a turn began
+        self._turn_held = None    # the arrow key held down right now (unstick only), or None
         self._wasd_pos0 = None    # where the current combo started (to measure its real heading)
         # Pause while a monster is being fought (Auto Hunt has a target), then
         # carry on along the path. fighting(): a fallback "in a fight" check
@@ -1357,35 +1362,34 @@ class GeoWalker:
         return self.loop or i + 1 < len(self.stops)
 
     def _unstick(self, pos, z=None):
-        """Pinned against something on a path/WASD walk: back off, then scan the
-        geodata all around and turn to face the roomiest way out (arrow keys),
-        so when we roll forward again we go somewhere there's actually room."""
+        """Wedged on an 8-way strafe: scan the geodata all around and STRAFE
+        toward the roomiest direction (a combo, cam0 + offset) to get clear.
+        No camera turn - the 8-way heading (cam0) must stay as calibrated."""
         self.release_all()
         self._wasd_keys = set()
         self._stuck_tries += 1
-        self.key("S", True)        # back off a step (further each try)
-        time.sleep(min(0.4 + 0.2 * self._stuck_tries, 1.2))
-        self.key("S", False)
-        best = None
+        # Where is there most room? (else just back off, opposite our heading.)
+        best = (self.camera + 180) % 360 if self.camera is not None else None
+        free = None
         if z is not None and self._geo_here:
             try:
                 dirs = [j * 22.5 for j in range(16)]
                 free = {a: S._free_along(self.geo, pos[0], pos[1], z, a, 240, entry=False) for a in dirs}
                 best = max(free, key=lambda a: free[a])
             except Exception:
-                best = None
+                free = None
+        room = f" ({free[best]:.0f}u)" if free and best in free else ""
+        self.note(f"stuck at {pos[0]:.0f},{pos[1]:.0f} - strafing toward the roomiest way {best}{room}"
+                  if best is not None else f"stuck at {pos[0]:.0f},{pos[1]:.0f}")
         if best is not None and self.cam0 is not None:
-            err = M.angle_diff(best, self.cam0)
-            self.note(f"stuck at {pos[0]:.0f},{pos[1]:.0f} - roomiest way is {best:.0f}"
-                      f" ({free[best]:.0f} units), turning there")
-            self._turn_toward(err)
-            self._turn_err0 = None  # don't second-guess this deliberate turn
-        else:
-            # No heading yet / no geodata: just swing the character a bit.
-            arrow = VK_RIGHT if self._stuck_tries % 2 else VK_LEFT
-            self.note(f"stuck at {pos[0]:.0f},{pos[1]:.0f} - turning to find a way out")
-            self._arrow_turn(arrow, min(0.35 + 0.2 * self._stuck_tries, 1.1))
-        self._wasd_pos0 = None
+            off, combo = min(WASD_COMBOS, key=lambda c: abs(M.angle_diff(c[0], M.angle_diff(best, self.cam0))))
+            for k in combo:
+                self.key(k, True)
+            time.sleep(min(0.4 + 0.2 * self._stuck_tries, 1.2))
+            for k in combo:
+                self.key(k, False)
+        self._wasd_keys = set()
+        self._wasd_pos0, self._wasd_t0 = None, None
         self._stuck_pos, self._stuck_t = list(pos), time.monotonic()
 
     def _arrow_turn(self, vk, secs):
@@ -1920,56 +1924,44 @@ class GeoWalker:
                 if now < dodge_until:
                     want = dodge_at
             if self.wasd:
-                # Tank steering, no camera: hold W to roll forward and tap the
-                # arrow keys to turn our heading toward the next geodata
-                # waypoint. The heading (cam0) is measured straight from the
-                # memory position as we move - two positions give the way we're
-                # going - so no minimap or compass is needed, and the wall sensor
-                # watches that same forward heading (exactly where we move).
-                # Heading (cam0) from any forward motion (rolling or a turn
-                # pulse): two memory positions give the way we're going.
-                if self._wasd_pos0 is not None \
-                        and math.dist(pos, self._wasd_pos0) >= WASD_LEARN_MOVE:
-                    mh = math.degrees(math.atan2(-(pos[1] - self._wasd_pos0[1]),
-                                                 pos[0] - self._wasd_pos0[0])) % 360
-                    self.cam0 = mh if self.cam0 is None \
-                        else (self.cam0 + 0.6 * M.angle_diff(mh, self.cam0)) % 360
-                    self.camera = self.cam0
-                    self._wasd_pos0 = list(pos)
-                    # While turning: is the heading error shrinking? If a held
-                    # arrow is making it worse, flip which way we turn.
-                    if self._turn_err0 is not None:
-                        cur = abs(M.angle_diff(want, self.cam0))
-                        if cur > abs(self._turn_err0) + 10:
-                            self._turn_sign = -self._turn_sign
-                            self._release_turn()
-                            self._turn_err0 = None
-                        else:
-                            self._turn_err0 = M.angle_diff(want, self.cam0)
-                self._wasd_off = 0.0
-                err = M.angle_diff(want, self.cam0) if self.cam0 is not None else 0.0
-                keys = {"W"}  # roll forward continuously - no dead stops
+                # 8-way WASD strafe on a calibrated heading, no camera. cam0 is
+                # the world angle W walks; each combo moves at cam0 + its fixed
+                # offset (0/45/.../315). The camera doesn't rotate, so cam0 is
+                # constant once known - we measure it ONLY from clean, full-speed
+                # moves (a blocked / wall-sliding move is slower, so it can't
+                # corrupt the heading).
+                if self._wasd_pos0 is not None and self._wasd_t0 is not None:
+                    moved = math.dist(pos, self._wasd_pos0)
+                    dt = now - self._wasd_t0
+                    if moved >= WASD_LEARN_MOVE and dt > 0.05:
+                        speed = moved / dt
+                        self._top_speed = max(self._top_speed, speed)
+                        if speed >= CLEAN_MIN and speed >= 0.6 * self._top_speed:
+                            mh = math.degrees(math.atan2(-(pos[1] - self._wasd_pos0[1]),
+                                                         pos[0] - self._wasd_pos0[0])) % 360
+                            obs = (mh - self._wasd_off) % 360  # back out the combo offset -> cam0
+                            self.cam0 = obs if self.cam0 is None \
+                                else (self.cam0 + 0.4 * M.angle_diff(obs, self.cam0)) % 360
+                        self._wasd_pos0, self._wasd_t0 = list(pos), now
+                # Before cam0 is known: cycle combos until one actually moves us
+                # (calibration, even if some ways are blocked). After: pick the
+                # combo whose direction is nearest the way to the waypoint.
+                if self.cam0 is None:
+                    if now - self._calib_t > 0.8:
+                        self._calib_i = (self._calib_i + 1) % len(WASD_COMBOS)
+                        self._calib_t = now
+                    off, combo = WASD_COMBOS[self._calib_i]
+                else:
+                    off, combo = min(WASD_COMBOS,
+                                     key=lambda c: abs(M.angle_diff(c[0], M.angle_diff(want, self.cam0))))
+                    self.camera = (self.cam0 + off) % 360  # the way we're really moving (for the sensor)
+                keys = set(combo)
                 for k in ("W", "A", "S", "D"):
                     if (k in keys) != (k in self.held):
                         self.key(k, k in keys)
-                if "W" not in self._wasd_keys:
-                    self._wasd_pos0 = list(pos)
-                self._wasd_keys = keys
-                # Curve toward the waypoint by HOLDING an arrow (turn the
-                # character while it keeps running), and let go once it's pointed
-                # at it - smooth, human-looking turns, never stopping. Hysteresis
-                # (start at FACE_TOL, hold until well inside it) avoids chatter.
-                turning = self._turn_held is not None
-                need = self.cam0 is not None and abs(err) > (FACE_TOL * 0.4 if turning else FACE_TOL)
-                if need:
-                    vk = VK_LEFT if (err > 0) == (self._turn_sign > 0) else VK_RIGHT
-                    if self._turn_held != vk:
-                        self._release_turn()
-                        r.send_inputs([r.key_event(vk)])
-                        self._turn_held, self._turn_err0 = vk, err
-                elif self._turn_held is not None:
-                    self._release_turn()
-                    self._turn_err0 = None
+                if keys != self._wasd_keys or self._wasd_off != off:
+                    self._wasd_keys, self._wasd_off = keys, off
+                    self._wasd_pos0, self._wasd_t0 = list(pos), now
                 if keys and walk_since is None:
                     walk_since = now
                 elif not keys:
