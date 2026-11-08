@@ -6465,7 +6465,7 @@ class Overlay:
         # corpse, waiting for a fight. Blank when nothing is walking. It lives in
         # a FIXED-HEIGHT frame (pack_propagate off) so a longer or shorter
         # message can never resize the helper window - overflow just clips.
-        status_box = tk.Frame(outer, bg=self.BG, height=self._px(30))
+        status_box = tk.Frame(outer, bg=self.BG, height=self._px(44))
         status_box.pack(fill="x", padx=(self._px(12) + 1, 0), pady=(self._px(4), 0))
         status_box.pack_propagate(False)
         self._status_label = tk.Label(status_box, text="", bg=self.BG, fg=self.DIM,
@@ -6709,9 +6709,10 @@ class Overlay:
         watched = nearby_watched.get()
         mem = target_mem.get()
         if watched:
-            nearest = watched[0]
-            extra = f" +{len(watched)-1}" if len(watched) > 1 else ""
-            self._set("Target", f"⚠ {nearest[0]} {nearest[1]:.0f}u{extra}", self.RED)
+            if len(watched) == 1:
+                self._set("Target", f"⚠ {watched[0][0]} {watched[0][1]:.0f}u", self.RED)
+            else:
+                self._set("Target", f"⚠ {len(watched)} players near (see below)", self.RED)
         elif mem is not None:  # memory is driving the target display (no OCR needed)
             if mem.get("id"):
                 self._set("Target", f"ID {mem['id']}", self.GOLD)
@@ -6770,7 +6771,10 @@ class Overlay:
         self._instances_button.configure(fg=self.GOLD if self._instances else self.TEXT)
         self._toggle_button.configure(
             text="❚❚  Pause" if active else "▶  Start")
-        if geowalk_on.is_set():
+        if watched:  # a watched player nearby: list them all here (wraps to lines)
+            self._status_label.configure(
+                text="⚠ " + ", ".join(f"{n} {d:.0f}u" for n, d in watched), fg=self.RED)
+        elif geowalk_on.is_set():
             self._status_label.configure(text=f"● {geowalk_status.get() or '…'}", fg=self.TEXT)
         else:
             self._status_label.configure(text="")
