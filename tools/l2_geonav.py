@@ -1687,23 +1687,20 @@ class GeoWalker:
                     goal = route[0]
                 there = heights.get(tuple(goal))
                 plan_z = z if there is None or z is None else (z + there) / 2
-                # A recorded trail: head straight for the next breadcrumb (no
-                # planning, so it works where the geodata is thin, e.g. inside
-                # Replica) - UNLESS the geodata shows a wall or a drop between us
-                # and it (a railing on a ledge above lower ground, say). Then
-                # consult the geodata and plan a route round it instead of
-                # walking through the wall.
-                if self.path_mode:
-                    if self._geo_here and not self._clear_to(pos, z, goal):
-                        detour = self.geo.plan(pos, goal, plan_z)
-                        if detour:
-                            self.note(f"breadcrumb {goal[0]:.0f},{goal[1]:.0f} is across a wall/drop"
-                                      f" - routing round it over the geodata ({len(detour)} pts)")
-                        path = detour or [tuple(goal)]
-                    else:
+                # Always plan the way to the next point over the geodata, so the
+                # route follows walkable ground round walls and drops and never
+                # cuts straight across them. Only where there's no geodata at all
+                # (e.g. inside Replica) do we head straight for it instead - the
+                # planner returns a single straight hop anyway where the way is
+                # clear, so this costs little between close breadcrumbs.
+                if not self.path_mode or self._geo_here:
+                    path = self.geo.plan(pos, goal, plan_z)
+                    if path is None and self.path_mode and self._clear_to(pos, z, goal):
+                        # The planner found nothing but the geodata says the
+                        # straight line is walkable: head straight (don't stall).
                         path = [tuple(goal)]
                 else:
-                    path = self.geo.plan(pos, goal, plan_z)
+                    path = [tuple(goal)]  # no geodata here: walk straight
                 if not path:
                     if route and len(route) > 1:
                         self.note(f"no path to waypoint {goal[0]:.0f},{goal[1]:.0f} - the next one")
