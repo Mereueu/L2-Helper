@@ -79,6 +79,7 @@ WASD_COMBOS = [(0.0, ("W",)), (45.0, ("W", "A")), (90.0, ("A",)), (135.0, ("S", 
                (180.0, ("S",)), (-135.0, ("S", "D")), (-90.0, ("D",)), (-45.0, ("W", "D"))]
 WASD_LEARN_MOVE = 24  # world units moved before the observed heading is trusted to update cam0
 FACE_TOL = 22  # degrees: within this of the waypoint we just roll forward; past it we tap the arrows to turn
+BIG_TURN = 70  # degrees off the waypoint beyond which we stop and turn in place (pulsing forward) instead of barreling on
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
 HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
 ATTACK_RANGE = 100  # world units: this close to a wanted monster, select and attack it
@@ -1916,7 +1917,9 @@ class GeoWalker:
                 # memory position as we move - two positions give the way we're
                 # going - so no minimap or compass is needed, and the wall sensor
                 # watches that same forward heading (exactly where we move).
-                if "W" in self._wasd_keys and self._wasd_pos0 is not None \
+                # Heading (cam0) from any forward motion (rolling or a turn
+                # pulse): two memory positions give the way we're going.
+                if self._wasd_pos0 is not None \
                         and math.dist(pos, self._wasd_pos0) >= WASD_LEARN_MOVE:
                     mh = math.degrees(math.atan2(-(pos[1] - self._wasd_pos0[1]),
                                                  pos[0] - self._wasd_pos0[0])) % 360
@@ -1930,26 +1933,34 @@ class GeoWalker:
                         if abs(M.angle_diff(want, self.cam0)) > abs(self._turn_err0) + 10:
                             self._turn_sign = -self._turn_sign
                         self._turn_err0 = None
-                self._wasd_off = 0.0  # we only ever walk straight forward (W)
-                # Steer toward the planned waypoint (path[0]). The geodata route
-                # already goes round walls and drops, so we follow it rather than
-                # chasing whatever happens to be clear right now (which wanders).
-                # The all-round geodata scan is used when we get wedged (unstick)
-                # to turn toward the roomiest way out.
+                self._wasd_off = 0.0
                 err = M.angle_diff(want, self.cam0) if self.cam0 is not None else 0.0
-                keys = {"W"}  # always roll forward: the scan steers us clear, the bumper backs off a real hit
-                for k in ("W", "A", "S", "D"):
-                    if (k in keys) != (k in self.held):
-                        self.key(k, k in keys)
-                if keys != self._wasd_keys:
+                if self.cam0 is None or abs(err) <= BIG_TURN:
+                    # Learning our heading, facing the waypoint, or off by only a
+                    # bit: roll forward, tapping an arrow to curve toward it.
+                    keys = {"W"}
+                    for k in ("W", "A", "S", "D"):
+                        if (k in keys) != (k in self.held):
+                            self.key(k, k in keys)
+                    if "W" not in self._wasd_keys:
+                        self._wasd_pos0 = list(pos)
                     self._wasd_keys = keys
-                    self._wasd_pos0 = list(pos) if keys else None
-                # Steer while rolling: tap an arrow to turn toward the (clear)
-                # waypoint heading. One tap at a time - wait for the next memory
-                # heading to measure it (and learn/flip the turn direction)
-                # before tapping again, so we don't over-turn.
-                if self.cam0 is not None and abs(err) > FACE_TOL and self._turn_err0 is None:
+                    if self.cam0 is not None and abs(err) > FACE_TOL and self._turn_err0 is None:
+                        self._turn_toward(err)
+                else:
+                    # Pointed well away from the waypoint: don't barrel off that
+                    # way. Stop, turn hard toward it, then a short forward pulse
+                    # so the heading re-measures to the new facing.
+                    for k in ("W", "A", "S", "D"):
+                        if k in self.held:
+                            self.key(k, False)
+                    self._wasd_keys = set()
                     self._turn_toward(err)
+                    self._wasd_pos0 = list(pos)
+                    self.key("W", True)
+                    time.sleep(0.2)
+                    self.key("W", False)
+                keys = self._wasd_keys
                 if keys and walk_since is None:
                     walk_since = now
                 elif not keys:
