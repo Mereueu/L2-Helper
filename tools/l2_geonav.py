@@ -717,6 +717,63 @@ def record_path(game, stop, note=print, reader=None, esc_stops=False):
     return [list(p) for p in pts]
 
 
+def _densify(geo, start, points, z0, gap):
+    """Break a polyline (start -> points) into breadcrumbs about `gap` units
+    apart, each with the geodata floor height there (so a generated trail reads
+    like a recorded one)."""
+    out, prev = [], (start[0], start[1])
+    for p in points:
+        d = math.dist(prev, p)
+        n = max(1, int(d // gap))
+        for k in range(1, n + 1):
+            t = k / n
+            x, y = prev[0] + (p[0] - prev[0]) * t, prev[1] + (p[1] - prev[1]) * t
+            zz = z0
+            try:
+                reg = geo.region(x, y)
+                h, _ = reg.layer_at(*reg.cell_of(x, y), z0)
+                zz = h
+            except Exception:
+                pass
+            out.append((x, y, zz))
+        prev = p
+    return out
+
+
+def trail_between(spots, note=print, gap=PATH_RECORD_GAP):
+    """A dense breadcrumb trail over the geodata (C:\\Claude\\geodata) through
+    the given spots in order - each leg is A*-planned (backtracking from goal
+    to start) and, if too far for that, routed with l2_route, then filled in to
+    walkable breadcrumbs. Returns [[x, y, z], ...] or None if any leg has no
+    path. The result saves/walks exactly like a recorded path."""
+    spots = [s for s in spots if s]
+    if len(spots) < 2:
+        return None
+    geo = GeoMap()
+    z0 = spots[0][2] if len(spots[0]) > 2 and spots[0][2] is not None else 0
+    trail = [(float(spots[0][0]), float(spots[0][1]), float(z0))]
+    for a, b in zip(spots, spots[1:]):
+        z = a[2] if len(a) > 2 and a[2] is not None else z0
+        leg = geo.plan((a[0], a[1]), (b[0], b[1]), z)
+        if not leg:
+            try:
+                import l2_route
+                pts = l2_route.route((a[0], a[1]), (b[0], b[1]), progress=None)
+                leg = [p[:2] for p in l2_route.waypoints(pts)] if pts else None
+            except Exception:
+                leg = None
+        if not leg:
+            note(f"no geodata path from {a[0]:.0f},{a[1]:.0f} to {b[0]:.0f},{b[1]:.0f}")
+            return None
+        if math.dist(leg[-1], (b[0], b[1])) > 1:
+            leg = list(leg) + [(b[0], b[1])]
+        trail += _densify(geo, trail[-1][:2], leg, z, gap)
+        if len(b) > 2 and b[2] is not None:
+            z0 = b[2]
+    note(f"trail: {len(trail)} breadcrumbs through {len(spots)} spots")
+    return [[round(p[0]), round(p[1]), round(p[2])] for p in trail]
+
+
 class GeoWalker:
     """Walks one character by the geodata until told to stop.
 

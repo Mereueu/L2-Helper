@@ -2392,6 +2392,30 @@ def clear_wanted_types():
     print("HUNT ZONE: wanted list cleared - will roam to any monster.")
 
 
+def make_spots_trail(name="spots trail"):
+    """Generate a walkable trail over the geodata through the saved spots (in
+    order) and save it as a path, so it can be walked with WASD from Paths."""
+    spots = [s for s in walk_spots.get() if s]
+    if len(spots) < 2:
+        print("TRAIL: save at least 2 spots first (SPOTS window).")
+        return
+
+    def work():
+        try:
+            geonav = _import_geonav()
+            pts = geonav.trail_between([(s["x"], s["y"], s.get("z")) for s in spots],
+                                       note=lambda t: print(f"TRAIL: {t}"))
+            if not pts:
+                print("TRAIL: couldn't build a geodata trail between the spots.")
+                return
+            geonav.save_path(name, pts)
+            print(f"TRAIL: saved '{name}' ({len(pts)} breadcrumbs) - open Paths and Walk it.")
+        except Exception as e:
+            print(f"TRAIL: failed - {e}")
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 def hunt_zone(radius):
     """HUNT ZONE: roam only within `radius` world units of where you stand now
     (Auto Hunt fights whatever you pull). Toggles a walk already on off."""
@@ -3535,13 +3559,16 @@ class SpotsWindow:
                 row=i, column=2, padx=(o._px(6), o._px(4)), pady=o._px(2))
             o._button(panel, "Clear", lambda n=i: self._clear(n)).grid(row=i, column=3, pady=o._px(2))
             self._labels.append(label)
-        tk.Label(body, text="Stand where you want a spot and press 'Save here' (it types /loc "
-                            "in the game). The way between spots is planned on the geodata.",
+        tk.Label(body, text="Stand where you want a spot and press 'Save here' (read from memory). "
+                            "'Make trail' plans a walkable trail over the geodata through the spots "
+                            "and saves it as a path to walk (WASD) from Paths.",
                  bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
                  justify="left").pack(anchor="w", pady=(o._px(4), 0))
         buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
         buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
-        o._button(buttons, "Done", self.close).pack(fill="x")
+        o._button(buttons, "Make trail", lambda: make_spots_trail()).pack(
+            side="left", fill="x", expand=True, padx=(0, o._px(6)))
+        o._button(buttons, "Done", self.close).pack(side="left", fill="x", expand=True)
 
     def _refresh(self):
         if not self.window.winfo_exists():
