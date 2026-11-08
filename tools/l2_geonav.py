@@ -1375,6 +1375,19 @@ class GeoWalker:
         time.sleep(secs)
         r.send_inputs([r.key_event(vk, up=True)])
 
+    def _clear_to(self, pos, z, p):
+        """True if the straight line from pos to world point p is walkable by
+        the geodata - no wall, steep drop (a ledge above lower ground) or
+        learned obstacle between. Used to decide whether to head straight for a
+        breadcrumb or to plan a route round it."""
+        if z is None:
+            return True
+        d = math.dist(pos[:2], p[:2])
+        if d < 1e-6:
+            return True
+        a = math.degrees(math.atan2(-(p[1] - pos[1]), p[0] - pos[0])) % 360
+        return S._free_along(self.geo, pos[0], pos[1], z, a, int(d) + S.RAY_STEP, entry=False) >= d - 16
+
     def _wanted_near(self, pos):
         """Position of the nearest wanted monster within HUNT_DETOUR of pos, or
         None (used to divert off a path to a monster, then carry on)."""
@@ -1673,12 +1686,24 @@ class GeoWalker:
                         route.pop(0)
                     goal = route[0]
                 there = heights.get(tuple(goal))
-                # A recorded trail: trust it - walk straight to the next
-                # breadcrumb, no geodata planning (so it works where the
-                # geodata is thin, e.g. inside Replica); the wall sensor and
-                # bump recovery still catch any surprise.
-                path = [tuple(goal)] if self.path_mode else \
-                    self.geo.plan(pos, goal, z if there is None or z is None else (z + there) / 2)
+                plan_z = z if there is None or z is None else (z + there) / 2
+                # A recorded trail: head straight for the next breadcrumb (no
+                # planning, so it works where the geodata is thin, e.g. inside
+                # Replica) - UNLESS the geodata shows a wall or a drop between us
+                # and it (a railing on a ledge above lower ground, say). Then
+                # consult the geodata and plan a route round it instead of
+                # walking through the wall.
+                if self.path_mode:
+                    if self._geo_here and not self._clear_to(pos, z, goal):
+                        detour = self.geo.plan(pos, goal, plan_z)
+                        if detour:
+                            self.note(f"breadcrumb {goal[0]:.0f},{goal[1]:.0f} is across a wall/drop"
+                                      f" - routing round it over the geodata ({len(detour)} pts)")
+                        path = detour or [tuple(goal)]
+                    else:
+                        path = [tuple(goal)]
+                else:
+                    path = self.geo.plan(pos, goal, plan_z)
                 if not path:
                     if route and len(route) > 1:
                         self.note(f"no path to waypoint {goal[0]:.0f},{goal[1]:.0f} - the next one")
@@ -1785,10 +1810,14 @@ class GeoWalker:
 
             while len(path) > 1 and math.dist(pos, path[0]) < LOOK_AHEAD and in_sight(path[1]):
                 path.pop(0)
-            # Off the path (a wall between us and it): a new one from here. (Not
-            # for its first point next to us - the open cell it starts from,
-            # when we stand on a wall's edge - nor again until we've moved.)
-            if not self.path_mode and math.dist(pos, path[0]) > OPEN_NEAR * G.CELL + 4 and not in_sight(path[0]) \
+            # Off the path (a wall or a drop between us and it): plan a new one
+            # from here over the geodata. On a trail too, wherever there's
+            # geodata (so a breadcrumb we've drifted across a wall from gets
+            # routed round, not walked into). (Not for its first point next to
+            # us - the open cell it starts from, when we stand on a wall's edge
+            # - nor again until we've moved.)
+            if (not self.path_mode or self._geo_here) \
+                    and math.dist(pos, path[0]) > OPEN_NEAR * G.CELL + 4 and not in_sight(path[0]) \
                     and now - replanned_t > REPLAN_EVERY \
                     and (replanned_at is None or math.dist(pos, replanned_at) > 48):
                 replanned_t, replanned_at = now, tuple(pos)
