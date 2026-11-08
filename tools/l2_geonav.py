@@ -827,7 +827,7 @@ class GeoWalker:
                  folder=None, goal=None, typing_lock=None, stops=None, loop=False, path=None,
                  wasd=False, fight_pause=False, fighting=None, zone_center=None, zone_radius=None,
                  wanted_types=None, vitals=lambda: None, show_tip=lambda xy: None, dot=None,
-                 record=False, see=False, target_key=None, attack_key=None):
+                 record=False, see=False, target_key=None, attack_key=None, attack_range=None):
         self.game, self.stop, self.busy = game, stop, busy
         self.record = record  # keep pictures + what we knew, for teaching l2_seeing
         self.rec = None
@@ -887,6 +887,7 @@ class GeoWalker:
         # confirm from memory the selection is a wanted type before attacking.
         self.target_key = target_key   # virtual-key code, or None (don't select)
         self.attack_key = attack_key   # virtual-key code, or None (don't attack)
+        self.attack_range = ATTACK_RANGE if attack_range is None else float(attack_range)
         self._attack_t = 0.0        # when we last pressed the attack key
         self._reengage_t = 0.0      # when we last re-pressed attack during a fight
         self._geo_region = None     # region the geodata-present check was last run for
@@ -985,7 +986,7 @@ class GeoWalker:
             return
         self._attack_t = now
         try:
-            near = self.reader.nearby(origin=tuple(pos[:2]), radius=ATTACK_RANGE,
+            near = self.reader.nearby(origin=tuple(pos[:2]), radius=self.attack_range,
                                       types=self.wanted_types)
         except Exception:
             near = []
