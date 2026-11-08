@@ -2273,6 +2273,8 @@ wanted_types = set()  # NPC template ids the hunt zone goes for (empty = any); s
 # as typed ("1", "q", "F1"); turned into virtual-key codes when the walk starts.
 hunt_target_key = LatestValue()
 hunt_attack_key = LatestValue()
+hunt_range = LatestValue()  # how close (world units) before it attacks a wanted monster
+HUNT_RANGE_DEFAULT = 100.0
 HUNT_KEYS_PATH = os.path.join(SCRIPT_DIR, "hunt_keys.json")
 
 
@@ -2282,16 +2284,19 @@ def _load_hunt_keys():
             d = json.load(f)
         hunt_target_key.set(str(d.get("target", "")))
         hunt_attack_key.set(str(d.get("attack", "")))
+        hunt_range.set(float(d.get("range", HUNT_RANGE_DEFAULT)))
     except Exception:
         hunt_target_key.set("")
         hunt_attack_key.set("")
+        hunt_range.set(HUNT_RANGE_DEFAULT)
 
 
 def _save_hunt_keys():
     try:
         with open(HUNT_KEYS_PATH, "w", encoding="utf-8") as f:
             json.dump({"target": hunt_target_key.get() or "",
-                       "attack": hunt_attack_key.get() or ""}, f)
+                       "attack": hunt_attack_key.get() or "",
+                       "range": hunt_range.get() or HUNT_RANGE_DEFAULT}, f)
     except Exception as e:
         print(f"PATHS: couldn't save the hunt keys: {e}")
 
@@ -2577,6 +2582,7 @@ def geowalk_loop(stop_event):
             loop=patrolling or path_mode, vitals=vitals.get, record=not path_mode, see=not path_mode,
             target_key=spam_key_vk(hunt_target_key.get() or ""),
             attack_key=spam_key_vk(hunt_attack_key.get() or ""),
+            attack_range=hunt_range.get(),
             show_tip=lambda xy: minimap_dot.set((xy[0], xy[1], time.monotonic())))
         walker.run()
         geowalk_on.clear()
@@ -3755,9 +3761,20 @@ class PathsWindow:
         for e in (self._target_key, self._attack_key):
             e.bind("<FocusOut>", lambda _ev: self._save_keys())
             e.bind("<Return>", lambda _ev: self._save_keys())
-        tk.Label(body, text="Leave blank to skip. The character attacks a wanted monster "
-                            "within 100 units: Target key picks the nearest, then Attack key swings "
-                            "(keep Pause for fights on).",
+        srow = tk.Frame(body, bg=o.BG)
+        srow.pack(fill="x", pady=(o._px(4), 0))
+        self._range_label = tk.Label(srow, text="Attack range: 100", bg=o.BG, fg=o.LABEL,
+                                     font=o._font(9), width=16, anchor="w")
+        self._range_label.pack(side="left")
+        self._range = tk.Scale(srow, from_=0, to=400, orient="horizontal", resolution=10,
+                               showvalue=False, bg=o.BG, fg=o.TEXT, troughcolor=o.FIELD,
+                               highlightthickness=0, bd=0, sliderrelief="flat",
+                               activebackground=o.GOLD, command=self._range_changed)
+        self._range.set(int(hunt_range.get() or HUNT_RANGE_DEFAULT))
+        self._range.pack(side="left", fill="x", expand=True)
+        tk.Label(body, text="Leave the keys blank to skip. The character attacks a wanted monster "
+                            "within Attack range: Target key picks the nearest, then Attack key "
+                            "swings (keep Pause for fights on). Range 0 = don't attack.",
                  bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
                  justify="left").pack(anchor="w", pady=(o._px(2), 0))
         self._rows = tk.Frame(body, bg=o.FIELD, padx=o._px(8), pady=o._px(6),
@@ -3780,6 +3797,14 @@ class PathsWindow:
 
     def _toggle_fight(self):
         (pause_for_fights.clear if pause_for_fights.is_set() else pause_for_fights.set)()
+
+    def _range_changed(self, value):
+        v = float(value)
+        hunt_range.set(v)
+        self._range_label.configure(text=f"Attack range: {int(v)}")
+        if getattr(self, "_range_save_after", None):
+            self.window.after_cancel(self._range_save_after)
+        self._range_save_after = self.window.after(400, _save_hunt_keys)  # debounce while dragging
 
     def _save_keys(self):
         for entry, store, name in ((self._target_key, hunt_target_key, "Target"),
