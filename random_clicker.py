@@ -527,9 +527,8 @@ clicker_state = ClickerState()
 current_target = LatestValue()  # latest target name (OCR), or None if no target
 # The current target read straight from memory (no OCR): None = memory isn't
 # driving the display (fall back to OCR), {"id": None} = memory on, no target,
-# {"id": <template id>, "dead": bool} = a target. Monster names come from a
-# template-id list the user supplies; until then we show the id. (No HP %: the
-# game has no reliable max-HP field to compute one from.)
+# {"id": <template id>} = a target. Just the template id - monster names come
+# from a template-id list the user supplies later.
 target_mem = LatestValue()
 TARGET_MEM_INTERVAL = 0.4
 ocr_status = LatestValue()  # None while starting, "on", or why OCR is off
@@ -1172,8 +1171,7 @@ def target_memory_loop(stop_event):
             if reader is None:
                 target_mem.set(None)  # no memory: let OCR drive the display
             elif reader.has_target():
-                target_mem.set({"id": reader.target_type(),
-                                "dead": bool(reader.target_dead())})
+                target_mem.set({"id": reader.target_type()})
             else:
                 target_mem.set({"id": None})  # memory on, nothing selected
         except Exception:
@@ -6467,9 +6465,7 @@ class Overlay:
         mem = target_mem.get()
         if mem is not None:  # memory is driving the target display (no OCR needed)
             if mem.get("id"):
-                dead = "   (dead)" if mem.get("dead") else ""
-                self._set("Target", f"ID {mem['id']}{dead}",
-                          self.DIM if mem.get("dead") else self.GOLD)
+                self._set("Target", f"ID {mem['id']}", self.GOLD)
             else:
                 self._set("Target", "none", self.DIM)
         else:
