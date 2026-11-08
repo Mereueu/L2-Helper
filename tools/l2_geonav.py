@@ -1346,28 +1346,35 @@ class GeoWalker:
         """Is there a spot after spot i (round and round: always)?"""
         return self.loop or i + 1 < len(self.stops)
 
-    def _unstick(self, pos):
-        """Pinned against something (same position for a few seconds) on a
-        path/WASD walk: back off, shuffle to the side, then turn the camera with
-        the arrow keys so the keyboard-relative steering faces a new way and the
-        character rotates off whatever it's snagged on. Alternates sides/turns
-        and steps a little further each try, then lets the steering re-aim."""
+    def _unstick(self, pos, z=None):
+        """Pinned against something on a path/WASD walk: back off, then scan the
+        geodata all around and turn to face the roomiest way out (arrow keys),
+        so when we roll forward again we go somewhere there's actually room."""
         self.release_all()
         self._wasd_keys = set()
         self._stuck_tries += 1
-        side = "D" if self._stuck_tries % 2 else "A"
-        arrow = VK_RIGHT if self._stuck_tries % 2 else VK_LEFT
-        self.note(f"stuck at {pos[0]:.0f},{pos[1]:.0f} - backing off ({side}) and turning the camera")
-        self.key("S", True)
-        self.key(side, True)
+        self.key("S", True)        # back off a step (further each try)
         time.sleep(min(0.4 + 0.2 * self._stuck_tries, 1.2))
         self.key("S", False)
-        self.key(side, False)
-        # Turn with the arrow keys (held like WASD) - the camera swings round, so
-        # W now walks a different way and the character twists free. Longer turn
-        # each further try.
-        self._arrow_turn(arrow, min(0.35 + 0.2 * self._stuck_tries, 1.1))
-        self.cam0 = None        # the camera moved: re-learn which world way W walks
+        best = None
+        if z is not None and self._geo_here:
+            try:
+                dirs = [j * 22.5 for j in range(16)]
+                free = {a: S._free_along(self.geo, pos[0], pos[1], z, a, 240, entry=False) for a in dirs}
+                best = max(free, key=lambda a: free[a])
+            except Exception:
+                best = None
+        if best is not None and self.cam0 is not None:
+            err = M.angle_diff(best, self.cam0)
+            self.note(f"stuck at {pos[0]:.0f},{pos[1]:.0f} - roomiest way is {best:.0f}"
+                      f" ({free[best]:.0f} units), turning there")
+            self._turn_toward(err)
+            self._turn_err0 = None  # don't second-guess this deliberate turn
+        else:
+            # No heading yet / no geodata: just swing the character a bit.
+            arrow = VK_RIGHT if self._stuck_tries % 2 else VK_LEFT
+            self.note(f"stuck at {pos[0]:.0f},{pos[1]:.0f} - turning to find a way out")
+            self._arrow_turn(arrow, min(0.35 + 0.2 * self._stuck_tries, 1.1))
         self._wasd_pos0 = None
         self._stuck_pos, self._stuck_t = list(pos), time.monotonic()
 
@@ -1664,7 +1671,14 @@ class GeoWalker:
                 if self._stuck_pos is None or math.dist(pos, self._stuck_pos) > STUCK_MOVE:
                     self._stuck_pos, self._stuck_t, self._stuck_tries = list(pos), now, 0
                 elif now - self._stuck_t > STUCK_SECS:
-                    self._unstick(pos)
+                    # Wedged: remember what's right ahead as an obstacle, shuffle
+                    # clear and turn toward the roomiest way out, then plan a
+                    # fresh route round the block (so we don't re-approach it).
+                    if z is not None and self._geo_here:
+                        self.bumped_into(pos, z)
+                    self._unstick(pos, z)
+                    path = None
+                    self._stuck_pos, self._stuck_t = list(pos), now
                     continue
             # Walking on a guess for too long (/loc not read, or not believed).
             if "W" in self.held and now - good_t > LOC_LOST + (ODO_LOC_EVERY if scale_now() else 0):
@@ -1917,19 +1931,11 @@ class GeoWalker:
                             self._turn_sign = -self._turn_sign
                         self._turn_err0 = None
                 self._wasd_off = 0.0  # we only ever walk straight forward (W)
-                # Sense obstacles all around from the geodata: free distance in
-                # 16 directions. If the way to the waypoint is blocked, aim at
-                # the nearest clear heading instead (local avoidance on top of
-                # the planned route).
-                if self.cam0 is not None and z is not None and self._geo_here:
-                    dirs = [j * 22.5 for j in range(16)]
-                    free = {a: S._free_along(self.geo, pos[0], pos[1], z, a,
-                                             SENSE_STOP + 16, entry=False) for a in dirs}
-                    at_want = free[min(free, key=lambda a: abs(M.angle_diff(a, want)))]
-                    if at_want < SENSE_STOP:
-                        clear = [a for a, d in free.items() if d >= SENSE_STOP]
-                        if clear:
-                            want = float(min(clear, key=lambda a: abs(M.angle_diff(a, want))))
+                # Steer toward the planned waypoint (path[0]). The geodata route
+                # already goes round walls and drops, so we follow it rather than
+                # chasing whatever happens to be clear right now (which wanders).
+                # The all-round geodata scan is used when we get wedged (unstick)
+                # to turn toward the roomiest way out.
                 err = M.angle_diff(want, self.cam0) if self.cam0 is not None else 0.0
                 keys = {"W"}  # always roll forward: the scan steers us clear, the bumper backs off a real hit
                 for k in ("W", "A", "S", "D"):
