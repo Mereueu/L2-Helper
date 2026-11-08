@@ -870,7 +870,8 @@ class GeoWalker:
         self._wasd_keys = set()   # movement keys held right now
         self._wasd_off = 0.0      # the held combo's offset from cam0 (degrees)
         self._turn_sign = 1       # which arrow turns which way (learned: flipped if a tap makes it worse)
-        self._turn_err0 = None    # heading error just before the last arrow tap (to check it helped)
+        self._turn_err0 = None    # heading error when the current turn began (to check it's helping)
+        self._turn_held = None    # the arrow key held down right now to curve the run (or None)
         self._wasd_pos0 = None    # where the current combo started (to measure its real heading)
         # Pause while a monster is being fought (Auto Hunt has a target), then
         # carry on along the path. fighting(): a fallback "in a fight" check
@@ -927,6 +928,13 @@ class GeoWalker:
     def release_all(self):
         for k in list(self.held):
             self.key(k, False)
+        self._release_turn()
+
+    def _release_turn(self):
+        """Let go of the arrow key we're holding to curve the run, if any."""
+        if self._turn_held is not None:
+            r.send_inputs([r.key_event(self._turn_held, up=True)])
+            self._turn_held = None
 
     def turn(self, counts):
         gx, gy, gw, gh = r.game_client_rect(self.game)
@@ -1927,40 +1935,40 @@ class GeoWalker:
                         else (self.cam0 + 0.6 * M.angle_diff(mh, self.cam0)) % 360
                     self.camera = self.cam0
                     self._wasd_pos0 = list(pos)
-                    # Did the last arrow tap turn us the way we meant? If the
-                    # heading error grew, flip which arrow turns which way.
+                    # While turning: is the heading error shrinking? If a held
+                    # arrow is making it worse, flip which way we turn.
                     if self._turn_err0 is not None:
-                        if abs(M.angle_diff(want, self.cam0)) > abs(self._turn_err0) + 10:
+                        cur = abs(M.angle_diff(want, self.cam0))
+                        if cur > abs(self._turn_err0) + 10:
                             self._turn_sign = -self._turn_sign
-                        self._turn_err0 = None
+                            self._release_turn()
+                            self._turn_err0 = None
+                        else:
+                            self._turn_err0 = M.angle_diff(want, self.cam0)
                 self._wasd_off = 0.0
                 err = M.angle_diff(want, self.cam0) if self.cam0 is not None else 0.0
-                if self.cam0 is None or abs(err) <= BIG_TURN:
-                    # Learning our heading, facing the waypoint, or off by only a
-                    # bit: roll forward, tapping an arrow to curve toward it.
-                    keys = {"W"}
-                    for k in ("W", "A", "S", "D"):
-                        if (k in keys) != (k in self.held):
-                            self.key(k, k in keys)
-                    if "W" not in self._wasd_keys:
-                        self._wasd_pos0 = list(pos)
-                    self._wasd_keys = keys
-                    if self.cam0 is not None and abs(err) > FACE_TOL and self._turn_err0 is None:
-                        self._turn_toward(err)
-                else:
-                    # Pointed well away from the waypoint: don't barrel off that
-                    # way. Stop, turn hard toward it, then a short forward pulse
-                    # so the heading re-measures to the new facing.
-                    for k in ("W", "A", "S", "D"):
-                        if k in self.held:
-                            self.key(k, False)
-                    self._wasd_keys = set()
-                    self._turn_toward(err)
+                keys = {"W"}  # roll forward continuously - no dead stops
+                for k in ("W", "A", "S", "D"):
+                    if (k in keys) != (k in self.held):
+                        self.key(k, k in keys)
+                if "W" not in self._wasd_keys:
                     self._wasd_pos0 = list(pos)
-                    self.key("W", True)
-                    time.sleep(0.2)
-                    self.key("W", False)
-                keys = self._wasd_keys
+                self._wasd_keys = keys
+                # Curve toward the waypoint by HOLDING an arrow (turn the
+                # character while it keeps running), and let go once it's pointed
+                # at it - smooth, human-looking turns, never stopping. Hysteresis
+                # (start at FACE_TOL, hold until well inside it) avoids chatter.
+                turning = self._turn_held is not None
+                need = self.cam0 is not None and abs(err) > (FACE_TOL * 0.4 if turning else FACE_TOL)
+                if need:
+                    vk = VK_LEFT if (err > 0) == (self._turn_sign > 0) else VK_RIGHT
+                    if self._turn_held != vk:
+                        self._release_turn()
+                        r.send_inputs([r.key_event(vk)])
+                        self._turn_held, self._turn_err0 = vk, err
+                elif self._turn_held is not None:
+                    self._release_turn()
+                    self._turn_err0 = None
                 if keys and walk_since is None:
                     walk_since = now
                 elif not keys:
