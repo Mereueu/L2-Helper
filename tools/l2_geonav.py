@@ -84,6 +84,7 @@ TARGET_TRIES = 3    # presses of the target key to land on a wanted monster (cyc
 TARGET_SETTLE = 0.12  # seconds after the target key before memory shows the new selection
 ATTACK_EVERY = 1.0  # seconds between attack attempts (don't spam the hotbar key)
 REENGAGE_EVERY = 1.5  # seconds between re-pressing attack during a fight (a buff/potion can interrupt it)
+ENGAGE_GRACE = 3.0  # seconds after selecting a target before a 0-HP read counts as dead (let HP load / the hit land)
 STUCK_SECS = 2.5   # seconds not moving toward the goal on a path/WASD walk before we unstick
 STUCK_MOVE = 24    # world units of movement that counts as "still going" (resets the stuck timer)
 TRAIL_CLEARANCE = 8  # cells (128 units) a generated trail keeps from walls (wider than a plain path)
@@ -890,6 +891,8 @@ class GeoWalker:
         self.attack_range = ATTACK_RANGE if attack_range is None else float(attack_range)
         self._attack_t = 0.0        # when we last pressed the attack key
         self._reengage_t = 0.0      # when we last re-pressed attack during a fight
+        self._engaged_addr = None   # the target we're fighting (its object address)
+        self._engaged_t = 0.0       # when we first selected that target (grace before Esc)
         self._geo_region = None     # region the geodata-present check was last run for
         self._geo_here = False      # is there geodata for where we are (the wall sensor needs it)
         self._stuck_pos = None      # where we last made real headway (to notice being pinned)
@@ -1025,19 +1028,29 @@ class GeoWalker:
         if user32.GetForegroundWindow() != self.game or self.busy():
             return
         try:
-            if not self.reader.has_target():
+            addr = self.reader.target()
+            if not addr:
+                self._engaged_addr = None
                 return
             dead = self.reader.target_dead()   # True / False / None (can't tell)
             ttype = self.reader.target_type()  # may be cleared (0) on a corpse
         except Exception:
             return
-        if dead:
+        now = time.monotonic()
+        if addr != self._engaged_addr:      # a newly selected target: start its timer
+            self._engaged_addr = addr
+            self._engaged_t = now
+            self._reengage_t = 0.0
+        # Only treat a 0-HP read as "dead" once we've held this target a few
+        # seconds - a freshly selected monster can read 0 HP before its HP
+        # loads / the first hit lands, and we don't want to Esc it right away.
+        if dead and now - self._engaged_t >= ENGAGE_GRACE:
             self._press_vk(VK_ESCAPE)       # drop the dead body (don't sit on it)
+            self._engaged_addr = None
             self._reengage_t = 0.0
             self.note("target dead - Esc to clear it")
             return
         if ttype in self.wanted_types:      # alive and one we pulled: keep swinging
-            now = time.monotonic()
             if now - self._reengage_t >= REENGAGE_EVERY:
                 self._reengage_t = now
                 self._press_vk(self.attack_key)
