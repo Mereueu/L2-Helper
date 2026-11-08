@@ -55,6 +55,7 @@ from l2_recorder import find_game  # noqa: E402
 from l2_replay import VK  # noqa: E402
 
 VK_ESCAPE, VK_RETURN = 0x1B, 0x0D
+VK_LEFT, VK_RIGHT = 0x25, 0x27  # arrow keys: turn the character (and camera) left / right
 PER_DEG = -5.67  # mouse counts per degree of camera turn (measured on Tatae)
 LOC_EVERY = 3.0  # seconds between /loc readings while walking
 LOC_EVERY_TIGHT = 1.2  # and where walls are near: less than TIGHT_ROOM units of room
@@ -88,7 +89,7 @@ ENGAGE_GRACE = 3.0  # seconds after selecting a target before a 0-HP read counts
 STUCK_SECS = 2.5   # seconds not moving toward the goal on a path/WASD walk before we unstick
 STUCK_MOVE = 24    # world units of movement that counts as "still going" (resets the stuck timer)
 TRAIL_CLEARANCE = 8  # cells (128 units) a generated trail keeps from walls (wider than a plain path)
-CLEARANCE = 5  # cells: keep this far from trees and walls where possible (the position runs on a guess between /locs)
+CLEARANCE = 7  # cells (112 units): keep this far from trees, walls and drops where possible (height jumps count as walls)
 SLOPE_FREE = 8  # height change per cell (16 units) that costs nothing extra (~27 degrees)
 SLOPE_COST = 6  # extra cost of steeper ground, growing with the square of the slope
 TURN_GAIN, TURN_MAX = 0.35, 30  # soft steering (share of the error, counts per step)
@@ -1343,21 +1344,36 @@ class GeoWalker:
         return self.loop or i + 1 < len(self.stops)
 
     def _unstick(self, pos):
-        """Pinned against something on a path/WASD walk: back off and shuffle to
-        the side (relative to the camera), alternating sides and stepping a
-        little further each try, then let the steering re-aim."""
+        """Pinned against something (same position for a few seconds) on a
+        path/WASD walk: back off, shuffle to the side, then turn the camera with
+        the arrow keys so the keyboard-relative steering faces a new way and the
+        character rotates off whatever it's snagged on. Alternates sides/turns
+        and steps a little further each try, then lets the steering re-aim."""
         self.release_all()
         self._wasd_keys = set()
         self._stuck_tries += 1
         side = "D" if self._stuck_tries % 2 else "A"
-        self.note(f"stuck at {pos[0]:.0f},{pos[1]:.0f} - backing off ({side})")
+        arrow = VK_RIGHT if self._stuck_tries % 2 else VK_LEFT
+        self.note(f"stuck at {pos[0]:.0f},{pos[1]:.0f} - backing off ({side}) and turning the camera")
         self.key("S", True)
         self.key(side, True)
         time.sleep(min(0.4 + 0.2 * self._stuck_tries, 1.2))
         self.key("S", False)
         self.key(side, False)
-        self._wasd_pos0 = None  # measure cam0 afresh after the shuffle
+        # Turn with the arrow keys (held like WASD) - the camera swings round, so
+        # W now walks a different way and the character twists free. Longer turn
+        # each further try.
+        self._arrow_turn(arrow, min(0.35 + 0.2 * self._stuck_tries, 1.1))
+        self.cam0 = None        # the camera moved: re-learn which world way W walks
+        self._wasd_pos0 = None
         self._stuck_pos, self._stuck_t = list(pos), time.monotonic()
+
+    def _arrow_turn(self, vk, secs):
+        """Hold an arrow key for `secs` to swing the camera (and turn the
+        character). Same SendInput press-and-hold as the WASD keys."""
+        r.send_inputs([r.key_event(vk)])
+        time.sleep(secs)
+        r.send_inputs([r.key_event(vk, up=True)])
 
     def _wanted_near(self, pos):
         """Position of the nearest wanted monster within HUNT_DETOUR of pos, or
