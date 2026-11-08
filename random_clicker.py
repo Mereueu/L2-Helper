@@ -6235,13 +6235,16 @@ class Overlay:
             self._values[name] = value
         # A live status line: what the walker (Auto Walk / Patrol / Paths /
         # Zone) is doing right now - walking, diverting, attacking, Esc off a
-        # corpse, waiting for a fight. Blank when nothing is walking.
-        # Fixed height (2 lines) and no wrapping growth, so a longer or shorter
-        # status message never resizes the helper window.
-        self._status_label = tk.Label(outer, text="", bg=self.BG, fg=self.DIM,
+        # corpse, waiting for a fight. Blank when nothing is walking. It lives in
+        # a FIXED-HEIGHT frame (pack_propagate off) so a longer or shorter
+        # message can never resize the helper window - overflow just clips.
+        status_box = tk.Frame(outer, bg=self.BG, height=self._px(30))
+        status_box.pack(fill="x", padx=(self._px(12) + 1, 0), pady=(self._px(4), 0))
+        status_box.pack_propagate(False)
+        self._status_label = tk.Label(status_box, text="", bg=self.BG, fg=self.DIM,
                                       font=self._font(8), anchor="nw", justify="left",
-                                      wraplength=self._px(300), height=2)
-        self._status_label.pack(fill="x", padx=(self._px(12) + 1, 0), pady=(self._px(4), 0))
+                                      wraplength=self._px(300))
+        self._status_label.pack(fill="both", expand=True)
 
     def _build_buttons(self):
         gap = self._px(4)
