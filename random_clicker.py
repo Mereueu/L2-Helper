@@ -527,14 +527,10 @@ clicker_state = ClickerState()
 current_target = LatestValue()  # latest target name (OCR), or None if no target
 # The current target read straight from memory (no OCR): None = memory isn't
 # driving the display (fall back to OCR), {"id": None} = memory on, no target,
-# {"id": <template id>, "hp": 0..1 or None, "dead": bool} = a target. Monster
-# names come from a template-id list the user supplies; until then we show the
-# id. HP % is current HP over the highest HP we've seen this target at (the
-# game has no reliable max-HP field) - so a target engaged from full reads a
-# true %, while one first seen already hurt reads 100% until it drops below
-# that. _target_peak tracks that high-water mark per target object.
+# {"id": <template id>, "dead": bool} = a target. Monster names come from a
+# template-id list the user supplies; until then we show the id. (No HP %: the
+# game has no reliable max-HP field to compute one from.)
 target_mem = LatestValue()
-_target_peak = {"addr": None, "peak": 0.0}
 TARGET_MEM_INTERVAL = 0.4
 ocr_status = LatestValue()  # None while starting, "on", or why OCR is off
 last_screenshot_time = LatestValue()  # time.monotonic() of the last saved screenshot
@@ -1176,25 +1172,9 @@ def target_memory_loop(stop_event):
             if reader is None:
                 target_mem.set(None)  # no memory: let OCR drive the display
             elif reader.has_target():
-                addr = reader.target()
-                hp = reader.target_hp()
-                cur = hp[0] if hp else None
-                tid = reader.target_type()
-                if cur is None:
-                    target_mem.set({"id": tid, "hp": None, "dead": False})
-                elif cur <= 0:
-                    _target_peak["addr"] = None
-                    target_mem.set({"id": tid, "hp": 0.0, "dead": True})
-                else:
-                    if addr != _target_peak["addr"]:          # a new target
-                        _target_peak["addr"], _target_peak["peak"] = addr, cur
-                    elif cur > _target_peak["peak"]:          # fuller than we've seen
-                        _target_peak["peak"] = cur
-                    peak = _target_peak["peak"]
-                    frac = cur / peak if peak > 0 else None
-                    target_mem.set({"id": tid, "hp": frac, "dead": False})
+                target_mem.set({"id": reader.target_type(),
+                                "dead": bool(reader.target_dead())})
             else:
-                _target_peak["addr"] = None
                 target_mem.set({"id": None})  # memory on, nothing selected
         except Exception:
             target_mem.set(None)
@@ -6487,12 +6467,9 @@ class Overlay:
         mem = target_mem.get()
         if mem is not None:  # memory is driving the target display (no OCR needed)
             if mem.get("id"):
-                if mem.get("dead"):
-                    self._set("Target", f"ID {mem['id']}   (dead)", self.DIM)
-                else:
-                    hp = mem.get("hp")
-                    pct = f"   {hp * 100:.0f}%" if hp is not None else ""
-                    self._set("Target", f"ID {mem['id']}{pct}", self.GOLD)
+                dead = "   (dead)" if mem.get("dead") else ""
+                self._set("Target", f"ID {mem['id']}{dead}",
+                          self.DIM if mem.get("dead") else self.GOLD)
             else:
                 self._set("Target", "none", self.DIM)
         else:
