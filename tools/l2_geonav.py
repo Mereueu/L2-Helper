@@ -78,6 +78,7 @@ PATH_RECORD_DT = 0.15  # seconds between position samples while recording
 WASD_COMBOS = [(0.0, ("W",)), (45.0, ("W", "A")), (90.0, ("A",)), (135.0, ("S", "A")),
                (180.0, ("S",)), (-135.0, ("S", "D")), (-90.0, ("D",)), (-45.0, ("W", "D"))]
 WASD_LEARN_MOVE = 24  # world units moved before the observed heading is trusted to update cam0
+FACE_TOL = 22  # degrees: within this of the waypoint we just roll forward; past it we tap the arrows to turn
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
 HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
 ATTACK_RANGE = 100  # world units: this close to a wanted monster, select and attack it
@@ -864,9 +865,11 @@ class GeoWalker:
         # Keyboard-only steering (no mouse turns). cam0 is the world angle W
         # walks (the camera's facing), learned from our own motion.
         self.wasd = wasd
-        self.cam0 = None
+        self.cam0 = None          # the character's heading (map angle W walks), measured from memory motion
         self._wasd_keys = set()   # movement keys held right now
         self._wasd_off = 0.0      # the held combo's offset from cam0 (degrees)
+        self._turn_sign = 1       # which arrow turns which way (learned: flipped if a tap makes it worse)
+        self._turn_err0 = None    # heading error just before the last arrow tap (to check it helped)
         self._wasd_pos0 = None    # where the current combo started (to measure its real heading)
         # Pause while a monster is being fought (Auto Hunt has a target), then
         # carry on along the path. fighting(): a fallback "in a fight" check
@@ -1375,6 +1378,18 @@ class GeoWalker:
         time.sleep(secs)
         r.send_inputs([r.key_event(vk, up=True)])
 
+    def _turn_toward(self, err):
+        """Tap an arrow key to turn our heading toward the waypoint while we
+        roll forward. err = want - heading (degrees, -180..180); the hold grows
+        with the error. Which arrow turns which way is learned (_turn_sign is
+        flipped when a tap makes the error worse)."""
+        vk = VK_LEFT if (err > 0) == (self._turn_sign > 0) else VK_RIGHT
+        hold = min(0.06 + abs(err) / 180.0 * 0.30, 0.35)
+        r.send_inputs([r.key_event(vk)])
+        time.sleep(hold)
+        r.send_inputs([r.key_event(vk, up=True)])
+        self._turn_err0 = err
+
     def _clear_to(self, pos, z, p):
         """True if the straight line from pos to world point p is walkable by
         the geodata - no wall, steep drop (a ledge above lower ground) or
@@ -1881,36 +1896,54 @@ class GeoWalker:
                 if now < dodge_until:
                     want = dodge_at
             if self.wasd:
-                # Keyboard-only: learn cam0 from the motion the current combo
-                # made, then hold the combo whose direction is nearest `want`.
-                if self._wasd_keys and self._wasd_pos0 is not None \
+                # Tank steering, no camera: hold W to roll forward and tap the
+                # arrow keys to turn our heading toward the next geodata
+                # waypoint. The heading (cam0) is measured straight from the
+                # memory position as we move - two positions give the way we're
+                # going - so no minimap or compass is needed, and the wall sensor
+                # watches that same forward heading (exactly where we move).
+                if "W" in self._wasd_keys and self._wasd_pos0 is not None \
                         and math.dist(pos, self._wasd_pos0) >= WASD_LEARN_MOVE:
                     mh = math.degrees(math.atan2(-(pos[1] - self._wasd_pos0[1]),
                                                  pos[0] - self._wasd_pos0[0])) % 360
-                    obs = (mh - self._wasd_off) % 360
-                    self.cam0 = obs if self.cam0 is None else (self.cam0 + 0.5 * M.angle_diff(obs, self.cam0)) % 360
-                    self.camera = mh  # our real direction of travel, for the wall sensor and the log
-                    self._wasd_pos0 = list(pos)  # measure the next stretch afresh
-                if self.cam0 is None:
-                    off, keys = 0.0, {"W"}  # go forward once to learn cam0
-                else:
-                    off, combo = min(WASD_COMBOS,
-                                     key=lambda c: abs(M.angle_diff(c[0], M.angle_diff(want, self.cam0))))
-                    keys = set(combo)
-                # The way we're about to move is the camera plus this combo's
-                # offset (we strafe while the camera stays put) - the wall sensor
-                # checks THIS, so it sees the wall we'd walk into, not the one the
-                # camera faces. Keep it set even while held up, so the sensor
-                # keeps watching the way we want to go.
-                self._wasd_off = off
-                if sensed_t is not None:
-                    keys = set()  # a wall in the way we want to go: hold still until it reroutes
+                    self.cam0 = mh if self.cam0 is None \
+                        else (self.cam0 + 0.6 * M.angle_diff(mh, self.cam0)) % 360
+                    self.camera = self.cam0
+                    self._wasd_pos0 = list(pos)
+                    # Did the last arrow tap turn us the way we meant? If the
+                    # heading error grew, flip which arrow turns which way.
+                    if self._turn_err0 is not None:
+                        if abs(M.angle_diff(want, self.cam0)) > abs(self._turn_err0) + 10:
+                            self._turn_sign = -self._turn_sign
+                        self._turn_err0 = None
+                self._wasd_off = 0.0  # we only ever walk straight forward (W)
+                # Sense obstacles all around from the geodata: free distance in
+                # 16 directions. If the way to the waypoint is blocked, aim at
+                # the nearest clear heading instead (local avoidance on top of
+                # the planned route).
+                if self.cam0 is not None and z is not None and self._geo_here:
+                    dirs = [j * 22.5 for j in range(16)]
+                    free = {a: S._free_along(self.geo, pos[0], pos[1], z, a,
+                                             SENSE_STOP + 16, entry=False) for a in dirs}
+                    at_want = free[min(free, key=lambda a: abs(M.angle_diff(a, want)))]
+                    if at_want < SENSE_STOP:
+                        clear = [a for a, d in free.items() if d >= SENSE_STOP]
+                        if clear:
+                            want = float(min(clear, key=lambda a: abs(M.angle_diff(a, want))))
+                err = M.angle_diff(want, self.cam0) if self.cam0 is not None else 0.0
+                keys = {"W"}  # always roll forward: the scan steers us clear, the bumper backs off a real hit
                 for k in ("W", "A", "S", "D"):
                     if (k in keys) != (k in self.held):
                         self.key(k, k in keys)
                 if keys != self._wasd_keys:
                     self._wasd_keys = keys
                     self._wasd_pos0 = list(pos) if keys else None
+                # Steer while rolling: tap an arrow to turn toward the (clear)
+                # waypoint heading. One tap at a time - wait for the next memory
+                # heading to measure it (and learn/flip the turn direction)
+                # before tapping again, so we don't over-turn.
+                if self.cam0 is not None and abs(err) > FACE_TOL and self._turn_err0 is None:
+                    self._turn_toward(err)
                 if keys and walk_since is None:
                     walk_since = now
                 elif not keys:
@@ -2008,16 +2041,17 @@ class GeoWalker:
             if reg_key != self._geo_region:
                 self._geo_region = reg_key
                 self._geo_here = os.path.exists(os.path.join(G.GEO_DIR, "%d_%d.l2j" % reg_key))
-            # The direction we're really moving: in WASD that's the camera plus
-            # the held combo's offset (we strafe while the camera stays put), so
-            # sense the wall we'd walk into, not the one the camera faces.
-            sense_dir = ((self.cam0 + self._wasd_off) % 360 if self.cam0 is not None else None) \
-                if self.wasd else self.camera
+            # Mouse steering senses a wall straight ahead (the camera faces where
+            # we go). WASD (tank) steering does its own all-round geodata scan up
+            # in the steering block and turns clear there, so this forward-only
+            # stop is off for it (it would freeze on a stale heading).
+            sense_dir = self.camera
             ahead = min([S._free_along(self.geo, pos[0], pos[1], z, sense_dir, SENSE_STOP + 16, entry=False)]
                         + [S._free_along(self.geo, pos[0], pos[1], z, sense_dir + side, SENSE_SIDE[1] + 8,
                                          entry=False) * SENSE_STOP / SENSE_SIDE[1]
                            for side in (-SENSE_SIDE[0], SENSE_SIDE[0])]) \
-                if z is not None and sense_dir is not None and now >= sense_off_until and self._geo_here else None
+                if z is not None and sense_dir is not None and not self.wasd \
+                and now >= sense_off_until and self._geo_here else None
             if ahead is not None and ahead < SENSE_STOP:
                 if self.wasd:
                     for k in ("W", "A", "S", "D"):
