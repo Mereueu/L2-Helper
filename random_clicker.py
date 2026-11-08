@@ -1219,8 +1219,7 @@ def player_watch_loop(stop_event):
     were_near = set()
     while not stop_event.is_set():
         try:
-            front = user32.GetForegroundWindow()
-            reader = _mem_reader_for(_window_pid(front)) if front in game_windows() else None
+            reader = _game_reader()  # the game window, not the focused one
             if reader is None or not watched_players:
                 nearby_watched.set(None if reader is None else [])
             else:
@@ -1244,12 +1243,23 @@ def player_watch_loop(stop_event):
         stop_event.wait(PLAYER_WATCH_INTERVAL)
 
 
+def _game_reader():
+    """A memory reader for the game window, found by the last-known game window
+    (NOT the focused window) - so it still works when the helper has focus, e.g.
+    while you click Add in the Watch window. The target stays set in the game's
+    memory even when the game isn't in front."""
+    hwnd = game_window.get()
+    wins = game_windows()
+    if not (hwnd and hwnd in wins):
+        hwnd = wins[0] if wins else None
+    return _mem_reader_for(_window_pid(hwnd)) if hwnd else None
+
+
 def watch_add_target():
     """Read the currently targeted player's cid from memory. Returns (cid, dist)
     or None if the target isn't a player / memory is off."""
     try:
-        front = user32.GetForegroundWindow()
-        reader = _mem_reader_for(_window_pid(front)) if front in game_windows() else None
+        reader = _game_reader()
         if reader is None:
             return None
         tp = reader.target_player()
