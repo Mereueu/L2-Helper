@@ -122,6 +122,7 @@ ODO_HEADING = 6  # map pixels slid (W held, the cone not read): the way we reall
 # The geodata as a collision sensor (with the odometer's position): a wall
 # (or learned obstacle) this near ahead - W let go, turned, on once clear.
 SENSE_STOP = 48  # world units
+LOOK_AHEAD = 320  # world units: a wall this far ahead in our path makes us re-plan round it early (before we reach it)
 SENSE_SIDE = (20, 14)  # degrees to each side, and world units free there needed (more: gaps' sides stop us)
 WALK_TURN_TIGHT = 20  # degrees off: stop walking while turning, where walls are near
 SENSE_SAME, SENSE_OFF = 40, 3.0  # held up that long twice within this many units: the sensor off this many seconds
@@ -2101,6 +2102,19 @@ class GeoWalker:
                                       f" ({len(detour)} pts)")
             else:
                 sensed_t = None
+                # Look much farther ahead along our heading: if a wall is coming
+                # up in our path, plan round it NOW (while still moving) so we
+                # curve away in advance instead of driving into it and wedging.
+                if self.wasd and self._geo_here and z is not None and sense_dir is not None \
+                        and goal is not None and now >= sense_off_until \
+                        and now - replanned_t > REPLAN_EVERY:
+                    far = S._free_along(self.geo, pos[0], pos[1], z, sense_dir, LOOK_AHEAD, entry=False)
+                    if far < LOOK_AHEAD - 16:
+                        detour = self.geo.plan(pos, goal, z)
+                        if detour and len(detour) > 1:
+                            path, replanned_t = detour, now
+                            self.note(f"wall ~{far:.0f} units ahead - routing round it in advance"
+                                      f" ({len(detour)} pts)")
             if sensed_t and now - sensed_t > SENSE_WAIT:
                 sensed_t, last_loc_t, path = None, 0.0, None  # held up too long: where are we really?
                 if sense_held_at is not None and math.dist(pos, sense_held_at) < SENSE_SAME:
