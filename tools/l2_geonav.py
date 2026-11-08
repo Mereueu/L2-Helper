@@ -2066,16 +2066,17 @@ class GeoWalker:
             if reg_key != self._geo_region:
                 self._geo_region = reg_key
                 self._geo_here = os.path.exists(os.path.join(G.GEO_DIR, "%d_%d.l2j" % reg_key))
-            # Mouse steering senses a wall straight ahead (the camera faces where
-            # we go). WASD (tank) steering does its own all-round geodata scan up
-            # in the steering block and turns clear there, so this forward-only
-            # stop is off for it (it would freeze on a stale heading).
+            # Forward collision sensor: the way we're really heading is where the
+            # character looks (mouse) or cam0, our measured travel heading (WASD -
+            # self.camera tracks it). Both: stop before a wall ahead and reroute,
+            # rather than bumping it. In open field it never fires, so the smooth
+            # run is untouched; it only bites near real geodata walls.
             sense_dir = self.camera
             ahead = min([S._free_along(self.geo, pos[0], pos[1], z, sense_dir, SENSE_STOP + 16, entry=False)]
                         + [S._free_along(self.geo, pos[0], pos[1], z, sense_dir + side, SENSE_SIDE[1] + 8,
                                          entry=False) * SENSE_STOP / SENSE_SIDE[1]
                            for side in (-SENSE_SIDE[0], SENSE_SIDE[0])]) \
-                if z is not None and sense_dir is not None and not self.wasd \
+                if z is not None and sense_dir is not None \
                 and now >= sense_off_until and self._geo_here else None
             if ahead is not None and ahead < SENSE_STOP:
                 if self.wasd:
