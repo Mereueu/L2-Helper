@@ -8844,10 +8844,10 @@ PHONE_APP_HTML = r"""<!doctype html>
   </div>
 
   <div class="small" style="margin:-6px 2px 12px">Tap = click · hold = right button (move your finger to turn the camera)</div>
-  <div class="label">Multibar — tap a character to switch to it</div>
+  <div class="label">MultiView — tap a character to switch to it</div>
   <div class="card" id="mbclosed">
-    <div class="small" style="margin-bottom:8px">Multibar is closed on the PC, so the other characters can't be shown live.</div>
-    <button data-act="multibar" class="wide" style="width:100%">Open Multibar on the PC</button>
+    <div class="small" style="margin-bottom:8px">MultiView is closed on the PC, so the other characters can't be shown live.</div>
+    <button data-act="multibar" class="wide" style="width:100%">Open MultiView on the PC</button>
   </div>
   <div class="bar" id="bar"></div>
 </div>
@@ -8891,7 +8891,7 @@ async function act(body, message) {
   catch (e) { if (e.message !== "login") toast(e.message); }
 }
 document.querySelectorAll("button[data-act]").forEach(b => b.onclick = () =>
-  act({action: b.dataset.act}, b.dataset.act === "multibar" ? "Opening Multibar on the PC…" : ""));
+  act({action: b.dataset.act}, b.dataset.act === "multibar" ? "Opening MultiView on the PC…" : ""));
 
 function age(s) {
   if (s == null) return "";
