@@ -3749,11 +3749,19 @@ class SpotsWindow:
     order, round and round. 'Save here' reads /loc in the game and keeps that
     spot (named after the place the game gives, e.g. "Elven Village")."""
 
-    def __init__(self, overlay, on_close):
+    def __init__(self, overlay, on_close, host_top=None, host_body=None):
         self._overlay = overlay
         self._on_close = on_close
         self._saving = None  # the slot being saved right now
         o = overlay
+        self._hosted = host_top is not None
+        self._o = ScaledTheme(overlay, layout_value("spots", OVERLAY_SCALE))
+        if self._hosted:  # embedded in the Routes window's Spots tab
+            self.window = host_top
+            self._body_parent = host_body
+            self._build()
+            self._refresh()
+            return
         top = self.window = tk.Toplevel(o.root)
         top.title("Spots")
         top.overrideredirect(True)
@@ -3762,16 +3770,18 @@ class SpotsWindow:
         top.configure(bg=o.BG, highlightthickness=1,
                       highlightbackground=o.BORDER, highlightcolor=o.BORDER)
         top.bind("<Escape>", lambda _e: self.close())
-        self._o = ScaledTheme(overlay, layout_value("spots", OVERLAY_SCALE))
+        self._body_parent = top
         self._build()
         root = overlay.root
         top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
         self._refresh()
 
     def _build(self):
-        o, top = self._o, self.window
-        o._header(top, "Spots", self.close)
-        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        o = self._o
+        parent = self._body_parent
+        if not self._hosted:
+            o._header(parent, "Spots", self.close)
+        body = tk.Frame(parent, bg=o.BG, padx=o._px(12), pady=o._px(8))
         body.pack(fill="x")
         tk.Label(body, text="Patrol walks 1 → 2 → 3 → 4 → 1 ...", bg=o.BG, fg=o.LABEL,
                  font=o._font(9)).pack(anchor="w")
@@ -3795,7 +3805,7 @@ class SpotsWindow:
                             "and saves it as a path to walk (WASD) from Paths.",
                  bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
                  justify="left").pack(anchor="w", pady=(o._px(4), 0))
-        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons = tk.Frame(parent, bg=o.BG, padx=o._px(12))
         buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
         o._button(buttons, "Make trail", lambda: make_spots_trail()).pack(
             side="left", fill="x", expand=True, padx=(0, o._px(6)))
@@ -3871,7 +3881,8 @@ class SpotsWindow:
         return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
 
     def close(self):
-        self.window.destroy()
+        if not self._hosted and self.window.winfo_exists():
+            self.window.destroy()
         self._on_close()
 
 
@@ -3880,7 +3891,7 @@ class PathsWindow:
     from the memory reader), and walk a saved trail by itself, round and round.
     Unlike the four patrol spots, a path keeps every turn of the route."""
 
-    def __init__(self, overlay, on_close):
+    def __init__(self, overlay, on_close, host_top=None, host_body=None):
         self._overlay = overlay
         self._on_close = on_close
         try:
@@ -3889,6 +3900,16 @@ class PathsWindow:
             self._geonav = None
             print(f"PATHS: {e}")
         o = overlay
+        self._hosted = host_top is not None
+        self._o = ScaledTheme(overlay, layout_value("paths", OVERLAY_SCALE))
+        self._shown = None  # the names last drawn (rebuild the rows only when they change)
+        self._walk_buttons = {}
+        if self._hosted:  # embedded in the Routes window's Paths tab
+            self.window = host_top
+            self._body_parent = host_body
+            self._build()
+            self._refresh()
+            return
         top = self.window = tk.Toplevel(o.root)
         top.title("Paths")
         top.overrideredirect(True)
@@ -3897,18 +3918,18 @@ class PathsWindow:
         top.configure(bg=o.BG, highlightthickness=1,
                       highlightbackground=o.BORDER, highlightcolor=o.BORDER)
         top.bind("<Escape>", lambda _e: self.close())
-        self._o = ScaledTheme(overlay, layout_value("paths", OVERLAY_SCALE))
-        self._shown = None  # the names last drawn (rebuild the rows only when they change)
-        self._walk_buttons = {}
+        self._body_parent = top
         self._build()
         root = overlay.root
         top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
         self._refresh()
 
     def _build(self):
-        o, top = self._o, self.window
-        o._header(top, "Paths", self.close)
-        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        o = self._o
+        parent = self._body_parent
+        if not self._hosted:
+            o._header(parent, "Paths", self.close)
+        body = tk.Frame(parent, bg=o.BG, padx=o._px(12), pady=o._px(8))
         body.pack(fill="x")
         tk.Label(body, text="Record a trail as you walk it, then walk it by itself.",
                  bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(anchor="w")
@@ -3979,7 +4000,7 @@ class PathsWindow:
                             "to save. Walking a path needs the memory reader (run as administrator).",
                  bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
                  justify="left").pack(anchor="w", pady=(o._px(4), 0))
-        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons = tk.Frame(parent, bg=o.BG, padx=o._px(12))
         buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
         o._button(buttons, "Done", self.close).pack(fill="x")
 
@@ -4069,7 +4090,60 @@ class PathsWindow:
         return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
 
     def close(self):
-        self.window.destroy()
+        if not self._hosted and self.window.winfo_exists():
+            self.window.destroy()
+        self._on_close()
+
+
+class RoutesWindow:
+    """ROUTES window: Spots (the patrol waypoints) and Paths (recorded trails)
+    together, switched by the two tabs at the top - one button on the panel."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Routes")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        th = self._o = ScaledTheme(overlay, layout_value("routes", OVERLAY_SCALE))
+        th._header(top, "Routes", self.close)
+        tabs = tk.Frame(top, bg=o.BG, padx=th._px(12), pady=th._px(2))
+        tabs.pack(fill="x")
+        self._spots_frame = tk.Frame(top, bg=o.BG)
+        self._paths_frame = tk.Frame(top, bg=o.BG)
+        self._tab = tk.StringVar(value="spots")
+        self._spots_tab = th._button(tabs, "Spots", lambda: self._show("spots"))
+        self._spots_tab.pack(side="left", fill="x", expand=True, padx=(0, th._px(6)))
+        self._paths_tab = th._button(tabs, "Paths", lambda: self._show("paths"))
+        self._paths_tab.pack(side="left", fill="x", expand=True)
+        self._spots = SpotsWindow(overlay, self.close, host_top=top, host_body=self._spots_frame)
+        self._paths = PathsWindow(overlay, self.close, host_top=top, host_body=self._paths_frame)
+        self._show("spots")
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+
+    def _show(self, which):
+        self._tab.set(which)
+        self._spots_frame.pack_forget()
+        self._paths_frame.pack_forget()
+        (self._spots_frame if which == "spots" else self._paths_frame).pack(fill="x")
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        if self.window.winfo_exists():
+            self.window.destroy()
         self._on_close()
 
 
@@ -4171,7 +4245,7 @@ class WatchWindow:
         self._on_close = on_close
         o = overlay
         top = self.window = tk.Toplevel(o.root)
-        top.title("Watch")
+        top.title("Radar")
         top.overrideredirect(True)
         top.attributes("-topmost", True)
         top.attributes("-alpha", OVERLAY_ALPHA)
@@ -4187,7 +4261,7 @@ class WatchWindow:
 
     def _build(self):
         o, top = self._o, self.window
-        o._header(top, "Watch Players", self.close)
+        o._header(top, "Radar", self.close)
         body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
         body.pack(fill="x")
         tk.Label(body, text="Target a player and Add. Your own characters are named "
@@ -4411,7 +4485,7 @@ class SpamEditor:
                      font=o._font(9)).grid(row=0, column=0, columnspan=3, sticky="w")
         tk.Label(body, text="Tick a character and type its keys, e.g. 1234567890 or 1 2 F1. "
                             "They're pressed in that game while Spam is on - in the background, minimized or in front. "
-                            "A name shows once that game has been in front.",
+                            "Names are read from each game, so they show without switching to it.",
                  bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
                  justify="left").pack(anchor="w", pady=(o._px(3), 0))
 
@@ -4578,8 +4652,8 @@ class MirrorEditor:
                        font=o._font(8), command=self._changed).grid(
             row=len(names) + 2, column=2, columnspan=2, sticky="e")
         tk.Label(body, text="The game you turn Mirror on in is the main one: only keys pressed "
-                            "there are copied, and never back to itself. A name shows once that "
-                            "game has been in front.",
+                            "there are copied, and never back to itself. Names are read from "
+                            "each game, so they show without switching to it.",
                  bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
                  justify="left").pack(anchor="w", pady=(o._px(3), 0))
 
@@ -5020,7 +5094,7 @@ class InstancesSidebar:
         self._tiles = []  # [[hwnd, frame, dot, label, thumbnail handle]]
 
         top = self.window = tk.Toplevel(o.root)
-        top.title("Multibar")
+        top.title("MultiView")
         top.overrideredirect(True)
         top.attributes("-topmost", True)  # no -alpha: Windows won't draw previews in it
         top.configure(bg=self.BG, highlightthickness=1,
@@ -5028,7 +5102,7 @@ class InstancesSidebar:
 
         header = tk.Frame(top, bg=self.BG, padx=o._px(12), pady=o._px(8))
         header.pack(fill="x")
-        title = tk.Label(header, text="MULTIBAR", bg=self.BG, fg=self.TEXT,
+        title = tk.Label(header, text="MULTIVIEW", bg=self.BG, fg=self.TEXT,
                          font=(self.FONT, -o._px(12), "bold"))
         title.pack(side="left")
         self._count = tk.Label(header, text="", bg=self.BG, fg=self.MUTED,
@@ -6554,7 +6628,7 @@ class Overlay:
         self._walk_button = self._button(extras, "2 spots", autowalk)
         if SHOW_TWO_SPOTS:
             self._walk_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._instances_button = self._button(extras, "Multibar", self.toggle_instances)
+        self._instances_button = self._button(extras, "MultiView", self.toggle_instances)
         self._instances_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._phone_button = self._button(extras, "Phone", self.open_phone_window)
         self._phone_button.pack(side="left", fill="x", expand=True)
@@ -6577,8 +6651,7 @@ class Overlay:
         self._geowalk_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._patrol_button = self._button(walk, "Patrol", patrol)
         self._patrol_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(walk, "Spots", self.open_spots).pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(walk, "Paths", self.open_paths).pack(side="left", fill="x", expand=True, padx=(0, gap))
+        self._button(walk, "Routes", self.open_routes).pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._button(walk, "Zone", self.open_zone).pack(side="left", fill="x", expand=True)
         mirroring = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
         mirroring.pack(fill="x", pady=(0, self._px(8)))
@@ -6587,7 +6660,7 @@ class Overlay:
         self._mirror_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._button(mirroring, "MirrorEdit", self.open_mirror_editor).pack(
             side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(mirroring, "Watch", self.open_watch).pack(side="left", fill="x", expand=True)
+        self._button(mirroring, "Radar", self.open_watch).pack(side="left", fill="x", expand=True)
         self._roam_button = self._button(extras, "Auto-roam", auto_roam)
         if SHOW_AUTO_ROAM:
             self._roam_button.pack(side="left", fill="x", expand=True, padx=(gap, 0))
@@ -6700,25 +6773,15 @@ class Overlay:
     def _mirror_editor_closed(self):
         self._mirror_editor = None
 
-    def open_spots(self):
-        """SPOTS button: the saved spots PATROL walks between."""
-        if getattr(self, "_spots_window", None):
-            self._spots_window.lift()
+    def open_routes(self):
+        """ROUTES button: Spots and Paths together, as two tabs in one window."""
+        if getattr(self, "_routes_window", None):
+            self._routes_window.lift()
         else:
-            self._spots_window = SpotsWindow(self, on_close=self._spots_closed)
+            self._routes_window = RoutesWindow(self, on_close=self._routes_closed)
 
-    def _spots_closed(self):
-        self._spots_window = None
-
-    def open_paths(self):
-        """PATHS button: record trails and walk saved ones."""
-        if getattr(self, "_paths_window", None):
-            self._paths_window.lift()
-        else:
-            self._paths_window = PathsWindow(self, on_close=self._paths_closed)
-
-    def _paths_closed(self):
-        self._paths_window = None
+    def _routes_closed(self):
+        self._routes_window = None
 
     def open_zone(self):
         """ZONE button: roam only within a radius of where you stand."""
@@ -6839,7 +6902,7 @@ class Overlay:
                   root.winfo_width(), root.winfo_height())]
         for window in (self._names_editor, self._scan_window, self._instances,
                        self._spam_editor, self._mirror_editor, self._phone_window,
-                       getattr(self, "_spots_window", None), getattr(self, "_paths_window", None),
+                       getattr(self, "_routes_window", None),
                        getattr(self, "_zone_window", None), getattr(self, "_watch_window", None)):
             if window:
                 rects.append(window.rect())
