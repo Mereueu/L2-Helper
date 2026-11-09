@@ -6937,20 +6937,13 @@ class Overlay:
                 self._set("Target", f"⚠ {watched[0][0]} {watched[0][1]:.0f}u", self.RED)
             else:
                 self._set("Target", f"⚠ {len(watched)} players near (see below)", self.RED)
-        elif mem is not None:  # memory is driving the target display (no OCR needed)
+        elif mem is not None:  # memory drives the target display - just the ID, no OCR
             if mem.get("id"):
                 self._set("Target", f"ID {mem['id']}", self.GOLD)
             else:
                 self._set("Target", "none", self.DIM)
         else:
-            status = ocr_status.get()
-            if status is None:
-                self._set("Target", "starting…", self.DIM)
-            elif status != "on":
-                self._set("Target", f"OCR {status}", self.RED)
-            else:
-                target = current_target.get()
-                self._set("Target", target or "none", self.GOLD if target else self.DIM)
+            self._set("Target", "memory off", self.RED)
 
         shot = last_screenshot_time.get()
         if shot is None:
