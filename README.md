@@ -5,33 +5,42 @@ A Windows overlay helper for Lineage II (PC version).
 ## Features
 
 - **Overlay** in the game's own style (L2H logo, resizable, can be minimized to its title bar).
-- **Target** name read from the game's target window (Windows OCR).
+- **Character names** are read straight from each client's memory (read-only), so every game
+  shows its character's name without switching to it - on the MultiView tiles, in the Spam and
+  Dualplay lists, in the Radar and on the phone.
+- **Target**: the selected target's object id, read from game memory (read-only).
 - **Spam**: presses chosen keys at a set speed - also in games that are in the background or
-  minimized, and with its own keys per character (**SpamEdit**).
-- **Mirror / MirrorEdit**: keys pressed in the main game (the one Mirror was turned on in) are
-  pressed once in the characters ticked in MirrorEdit, also in the background or minimized. Only
+  minimized, and with its own keys per character. The **Spam** button opens the window, which
+  has a Start/Stop toggle at the top and the per-character keys below it.
+- **Dualplay**: keys pressed in the main game (the one Dualplay was turned on in) are pressed
+  once in the characters ticked in the Dualplay window, also in the background or minimized. Only
   the listed keys are copied (not clicks, and not while Shift, Ctrl, Alt or the Windows key is
   held), so each character does what that key means on its own hotbar. Each character can skip
-  keys (Z on a healer). With a healer and its resurrect key chosen in MirrorEdit, whoever dies
-  (position N in the main game's party window = name N of the CP list, or the name read there)
-  is resurrected from the background: the healer gets `/target Name`, then that key.
-- **Invite CP / Edit CP**: types `/invite` for each saved name.
-- **Retaliate**: when the attack icon appears, clicks it, holds Ctrl and spams.
-- **A. Ress / A. Party**: accepts resurrections and party invitations. After accepting a
-  resurrection, A. Ress waits 2 seconds and presses Z (Auto Hunt) once. A. Ress also watches the
-  games behind other windows and accepts there without switching to them (not minimized ones:
-  they have no picture to read).
-- **P. Ress**: when one of your characters in the party dies (HP bar empty in the party
-  window, or the status window of the game in front) and the healer is alive: Spam off, switch
-  to the healer, click the dead character's name in the party window, click the resurrection
-  skill (found by its icon - Blessed Resurrection, built in), switch to the dead character,
-  press OK on the offer, press Z (Auto Hunt), Spam on again. The healer is Thyme unless
-  `party_ress.json` next to the program says `{"healer": "Name"}`.
-- **Multibar**: live previews of every game window; click one to switch. Character names are
-  read from each game's CP/HP/MP/VP status window.
+  keys (Z on a healer). With a healer and its resurrect key chosen, whoever dies (position N in
+  the main game's party window = name N of the CP list, or the name read there) is resurrected
+  from the background: the healer gets `/target Name`, then that key. One window holds the
+  Start/Stop toggle and the per-character list.
+- **CP**: one button to edit the saved name list and type `/invite` for each name on it.
+- **Actions**: one button opens four independent on/off toggles:
+  - **Retaliate**: when the attack icon appears, clicks it, holds Ctrl and spams.
+  - **A. Ress / A. Party**: accept resurrections and party invitations. After accepting a
+    resurrection, A. Ress waits 2 seconds and presses Z (Auto Hunt) once. A. Ress also watches
+    the games behind other windows and accepts there without switching to them (not minimized
+    ones: they have no picture to read).
+  - **P. Ress**: when one of your characters in the party dies (HP bar empty in the party window,
+    or the status window of the game in front) and the healer is alive: Spam off, switch to the
+    healer, click the dead character's name in the party window, click the resurrection skill
+    (found by its icon - Blessed Resurrection, built in), switch to the dead character, press OK
+    on the offer, press Z (Auto Hunt), Spam on again. The healer is Thyme unless
+    `party_ress.json` next to the program says `{"healer": "Name"}`.
+- **MultiView**: live previews of every game window; click one to switch. Each tile is labelled
+  with its character's name (from memory).
+- **Radar**: warns when a watched player is near. The players are tracked by object id, so names
+  come from memory and the target is read from the watched game window - no typing.
 - **Phone**: control the helper and watch the games from a phone (same Wi-Fi, or anywhere via a
   Cloudflare quick tunnel), with a PIN. Tap = click, hold = right button / camera turn. The
-  phone page can also edit the Spam settings and the CP names (like Edit CP).
+  phone page can also edit the Spam settings and the CP names, and shows every game live
+  (MultiView).
 - **Auto Walk**: reads `/loc`, loads the geodata of that area and explores it on planned paths
   round trees, rocks and walls (W + right-button steering, no left clicks). While the game's
   Auto Hunt fights (a target is selected) it holds still; afterwards it reads `/loc` and walks on.
@@ -41,14 +50,17 @@ A Windows overlay helper for Lineage II (PC version).
   steps back and goes round it.
   Safety: HP under 40% (no fight) - it sits (`/sit`) until 90%, then stands and walks on; the
   character dead or a player attacking (the pink attack icon) - it stops.
-- **Patrol / Spots**: up to 4 saved spots ("Save here" types `/loc` and keeps the place, named
+- **Patrol / Routes**: up to 4 saved spots ("Save here" types `/loc` and keeps the place, named
   after the game's "Near ..." name); Patrol walks between them round and round, with routes of
-  waypoints over several geodata regions for far spots, pausing for Auto Hunt fights.
+  waypoints over several geodata regions for far spots, pausing for Auto Hunt fights. The Routes
+  window holds both the saved Spots and the generated Paths.
 - **License**: one PC per key, expiry inside the key.
 - Works at any game resolution and Windows display scaling.
 
 ## Tools (`tools/`)
 
+- `l2_reader.py` - reads character position, target and character names from the game's memory
+  (read-only: query + read access only, no writing or injection).
 - `l2_recorder.py` - records a character's screen, keys and mouse (incl. mouse-look) for learning a route.
 - `l2_replay.py` - replays a recorded walk.
 - `l2_visual.py` - recognises where along a recorded route the character is (OpenCV point
@@ -70,13 +82,18 @@ py -3.14 -m pip install winrt-runtime winrt-Windows.Media.Ocr winrt-Windows.Glob
 py -3.14 random_clicker.py
 ```
 
-The tools (and Auto Walk / Patrol) also need `numpy`, `opencv-python-headless` and `Pillow`;
-the DINOv2 tools also `torch`, `torchvision` and `transformers`.
+Windows OCR is still used to read the accept dialogs (A. Ress) and to scan on-screen names; the
+character names and the target id come from game memory. The tools (and Auto Walk / Patrol) also
+need `numpy`, `opencv-python-headless` and `Pillow`; the DINOv2 tools also `torch`, `torchvision`
+and `transformers`.
 
 ## Geodata (not in the repository)
 
 Auto Walk and Patrol need L2J geodata in a `geodata\` folder next to the program: the region
-files `XX_YY.l2j`, built from the current game client with l2mapconv
+files `XX_YY.l2j`. A prebuilt set is attached to the
+[`geodata` release](https://github.com/Mereueu/L2-Helper/releases/tag/geodata) - download
+`geodata.zip` and extract it so `geodata\` sits beside `L2 Helper.exe`. To build your own from
+the current game client, use l2mapconv
 (`l2mapconv.exe --build --client-root "<Lineage II folder>" -- XX_YY`), so newer areas like
 Replica / Mountain of the Gods are covered too.
 Internet access for the phone needs `cloudflared.exe` (Cloudflare's official release) next to
