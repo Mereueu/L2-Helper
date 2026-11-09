@@ -3653,7 +3653,7 @@ class NamesEditor:
 
     def _build(self):
         o, top = self._theme, self.window
-        o._header(top, "Edit CP", self.close)
+        o._header(top, "CP", self.close)
 
         body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
         body.pack(fill="x")
@@ -3684,7 +3684,10 @@ class NamesEditor:
                  font=o._font(8)).pack()
         buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
         buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
-        o._button(buttons, "Done", self.close).pack(fill="x")
+        # Invite CP merged in here, next to Done.
+        o._button(buttons, "Invite CP", invite_cp).pack(
+            side="left", fill="x", expand=True, padx=(0, o._px(6)))
+        o._button(buttons, "Done", self.close).pack(side="left", fill="x", expand=True)
 
     def _focus(self):
         self.window.focus_force()
@@ -6717,9 +6720,8 @@ class Overlay:
 
         invites = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
         invites.pack(fill="x", pady=(0, gap))
-        self._button(invites, "Invite CP", invite_cp).pack(
-            side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(invites, "Edit CP", self.open_cp_editor).pack(
+        # One CP button: it opens the CP window, which has Invite CP inside it.
+        self._button(invites, "CP", self.open_cp_editor).pack(
             side="left", fill="x", expand=True)
 
         extras = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
