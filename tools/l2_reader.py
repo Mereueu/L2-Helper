@@ -65,6 +65,13 @@ ACTOR_TYPE_OFF = 0x148   # actor + this = NPC template id (the "kind")
 ACTOR_HP_OFF = 0x21c     # actor + this = current HP (float); 0 on a dead body
 ACTOR_MAXHP_OFF = 0x218  # actor + this = max HP (float)
 
+# The logged-in character's own name. The NCSoft overlay helper keeps it as an
+# MSVC std::wstring in its data section, at a fixed module-relative address.
+# Layout: +0x00 inline UTF-16 buffer OR a pointer (when capacity >= 8),
+# +0x10 length (wchars), +0x14 capacity. Same RVA in every client of this build.
+NAME_MODULE = "ncoverlay_helper32.dll"
+NAME_RVA = 0x32e268
+
 MODULE = "Engine.dll"
 # The exported symbols we need: (our key, name substrings all present in the
 # mangled export). C++ methods are MSVC-mangled in the export table, so we
@@ -175,6 +182,7 @@ class Reader:
         self.target_off = None  # controller + this = SelectedActor (the combat target); None if not found
         self._export_table = []  # (name, rva) from the file, for optional lookups
         self.level_off = None  # controller + this = ULevel (found by the pawn-membership scan)
+        self._name_base = None  # cached base of NAME_MODULE (0 = looked, not loaded)
 
     # -- open / close
     def __enter__(self):
@@ -578,6 +586,40 @@ class Reader:
         if hp is None:
             return None
         return hp[0] <= 0.0
+
+    def own_name(self):
+        """This client's own logged-in character name, read from the NCSoft
+        overlay helper's data (an MSVC std::wstring at a fixed module RVA), or
+        None if it can't be read. Deterministic and read-only; survives
+        teleports/relogs since it's the overlay's copy of the login name."""
+        if self._name_base is None:
+            try:
+                self._name_base = self.find_module(NAME_MODULE)[0] or 0
+            except Exception:
+                self._name_base = 0
+        if not self._name_base:
+            return None
+        obj = self._name_base + NAME_RVA
+        size = self._i(obj + 0x10)      # _Mysize (length in wchars)
+        cap = self._i(obj + 0x14)       # _Myres (capacity)
+        if size is None or cap is None or not (0 < size <= 64):
+            return None
+        data = self.read_ptr(obj) if cap >= 8 else obj  # SSO: inline vs pointer
+        if not data:
+            return None
+        b = self.read(data, size * 2)
+        if not b:
+            return None
+        try:
+            name = b.decode("utf-16-le")
+        except Exception:
+            return None
+        return name or None
+
+    def own_cid(self):
+        """This client's own character creature id, or None."""
+        ch = self.character()
+        return self._i(ch + ACTOR_CID_OFF) if ch else None
 
     # -- the level's actor list (what's nearby)
     def _i(self, addr):

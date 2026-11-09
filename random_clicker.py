@@ -540,6 +540,11 @@ watch_warn_dist = LatestValue()  # world units: warn when a watched player is th
 WATCH_WARN_DEFAULT = 1500.0
 PLAYER_WATCH_INTERVAL = 2.0     # seconds between scans for watched players
 WATCH_PLAYERS_PATH = os.path.join(SCRIPT_DIR, "watch_players.json")
+NAME_MEMORY_INTERVAL = 3.0      # seconds between reading each game's own name from memory
+# Character cid (the server object id, the same in every client) -> name, learned
+# from each running client's own name in memory. Lets Watch name the user's own
+# characters without typing, and names any of them that come near.
+known_character_cids = {}
 
 
 def _load_watched():
@@ -1266,6 +1271,47 @@ def watch_add_target():
         return (tp["cid"], tp["dist"]) if tp else None
     except Exception:
         return None
+
+
+def name_from_memory(hwnd):
+    """This game window's own character name straight from its memory (no OCR,
+    no bringing it to the front), or None. Also records its cid->name so the
+    Watch list can name the user's own characters without typing."""
+    try:
+        reader = _mem_reader_for(_window_pid(hwnd))
+        if reader is None:
+            return None
+        name = reader.own_name()
+        if not name:
+            return None
+        cid = reader.own_cid()
+        if cid not in (None, 0, -1):
+            known_character_cids[cid] = name
+        return name
+    except Exception:
+        return None
+
+
+def name_memory_loop(stop_event):
+    """Keep character_names filled from each game's memory, so the Multibar,
+    SpamEdit, MirrorEdit and phone label every window by character without OCR
+    or stealing focus. The front-bringing OCR discovery stays only as a fallback
+    for windows memory can't read (e.g. the helper isn't elevated)."""
+    while not stop_event.is_set():
+        try:
+            changed = False
+            for hwnd in game_windows():
+                name = name_from_memory(hwnd)
+                if name and character_names.get(hwnd) != name:
+                    print(f"NAME: game window {hwnd} is {name} (from memory).")
+                    character_names[hwnd] = name
+                    _name_candidates.pop(hwnd, None)
+                    changed = True
+            if changed:
+                save_character_names()
+        except Exception:
+            pass
+        stop_event.wait(NAME_MEMORY_INTERVAL)
 
 
 def start_background(target, name):
@@ -4144,8 +4190,10 @@ class WatchWindow:
         o._header(top, "Watch Players", self.close)
         body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
         body.pack(fill="x")
-        tk.Label(body, text="Target a player, type their name, Add. You're warned (beep + "
-                            "red banner) when a listed player comes within the warn distance.",
+        tk.Label(body, text="Target a player and Add. Your own characters are named "
+                            "automatically; for anyone else, type a name first. You're "
+                            "warned (beep + red banner) when a listed player comes within "
+                            "the warn distance.",
                  bg=o.BG, fg=o.LABEL, font=o._font(8), wraplength=o._px(290),
                  justify="left").pack(anchor="w")
         self._tgt = tk.Label(body, text="", bg=o.BG, fg=o.DIM, font=o._font(8))
@@ -4183,12 +4231,14 @@ class WatchWindow:
         o._button(buttons, "Done", self.close).pack(fill="x")
 
     def _add(self):
-        name = self._name.get().strip()
-        if not name:
-            self._tgt.configure(text="type a name first", fg=self._o.RED); return
         got = watch_add_target()
         if not got:
             self._tgt.configure(text="no player targeted (or memory off)", fg=self._o.RED); return
+        # A name you typed wins; otherwise use the name read from that character's
+        # own client (your own characters are named automatically, no typing).
+        name = self._name.get().strip() or known_character_cids.get(got[0], "")
+        if not name:
+            self._tgt.configure(text="unknown player - type a name", fg=self._o.RED); return
         watched_players[str(got[0])] = name
         _save_watched()
         self._name.delete(0, "end")
@@ -4227,7 +4277,10 @@ class WatchWindow:
         th = self._o
         got = watch_add_target()
         if got:
-            self._tgt.configure(text=f"targeted player id {got[0]}  ({got[1]:.0f}u away)", fg=th.TEXT)
+            known = known_character_cids.get(got[0])
+            label = (f"targeted {known}  ({got[1]:.0f}u away)" if known
+                     else f"targeted player id {got[0]}  ({got[1]:.0f}u away)")
+            self._tgt.configure(text=label, fg=th.TEXT)
         else:
             self._tgt.configure(text="no player targeted", fg=th.DIM)
         key = tuple(sorted(watched_players.items()))
@@ -9013,6 +9066,7 @@ def main():
         start_background(screenshot_loop, "screenshots"),
         start_background(target_ocr_loop, "target-ocr"),
         start_background(target_memory_loop, "target-memory"),
+        start_background(name_memory_loop, "name-memory"),
         start_background(player_watch_loop, "player-watch"),
         start_background(spam_loop, "spam"),
         start_background(mirror_loop, "mirror"),
