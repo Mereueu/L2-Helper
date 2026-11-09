@@ -6450,7 +6450,9 @@ class Overlay:
         body.pack(fill="x")
         body.columnconfigure(1, weight=1)
         self._values = {}
-        rows = ("Clicker", "Clicks", "Screenshot", "Admin", "License")
+        # Admin / License are hidden (the license expiry check still runs; _set
+        # just skips rows that aren't shown).
+        rows = ("Clicker", "Clicks", "Screenshot")
         if not SHOW_START:  # the clicker can't be started, so its rows are hidden too
             rows = rows[2:]
         for row, name in enumerate(rows):
