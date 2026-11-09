@@ -4095,6 +4095,66 @@ class PathsWindow:
         self._on_close()
 
 
+class ActionsWindow:
+    """ACTIONS window: the combat auto-toggles - Retaliate, A. Ress (accept
+    resurrection), A. Party (accept party invites) and P. Ress (party ress) -
+    each on/off, in one popup off the Actions button."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Actions")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        th = self._o = ScaledTheme(overlay, layout_value("actions", OVERLAY_SCALE))
+        th._header(top, "Actions", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=th._px(12), pady=th._px(8))
+        body.pack(fill="x")
+        self._toggles = []  # (button, on-event, label)
+        for label, fn, ev in (("Retaliate", retaliate, retaliate_on),
+                               ("A. Ress", auto_ress, ress_on),
+                               ("A. Party", auto_party, party_on),
+                               ("P. Ress", party_ress, party_ress_on)):
+            b = th._button(body, label, fn)
+            b.pack(fill="x", pady=(0, th._px(4)))
+            self._toggles.append((b, ev, label))
+        buttons = tk.Frame(top, bg=o.BG, padx=th._px(12))
+        buttons.pack(fill="x", pady=(th._px(2), th._px(10)))
+        th._button(buttons, "Done", self.close).pack(fill="x")
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        self._refresh()
+
+    def _refresh(self):
+        if not self.window.winfo_exists():
+            return
+        th = self._o
+        for b, ev, label in self._toggles:
+            if ev.is_set():
+                b.configure(text=f"■  Stop {label.lower()}", fg=th.RED)
+            else:
+                b.configure(text=label, fg=th.TEXT)
+        self.window.after(300, self._refresh)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        if self.window.winfo_exists():
+            self.window.destroy()
+        self._on_close()
+
+
 class RoutesWindow:
     """ROUTES window: Spots (the patrol waypoints) and Paths (recorded trails)
     together, switched by the two tabs at the top - one button on the panel."""
@@ -4392,7 +4452,7 @@ class SpamEditor:
         spam_editor_open.set()  # SPAM pauses while you type here
 
         top = self.window = tk.Toplevel(o.root)
-        top.title("SpamEdit")
+        top.title("Spam")
         top.overrideredirect(True)
         top.attributes("-topmost", True)
         top.attributes("-alpha", OVERLAY_ALPHA)
@@ -4407,6 +4467,19 @@ class SpamEditor:
         root = overlay.root
         top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
         top.after(50, lambda: (top.focus_force(), self._focus(0)))
+        self._refresh_toggle()
+
+    def _refresh_toggle(self):
+        if not self.window.winfo_exists():
+            return
+        try:
+            if spam_on.is_set():
+                self._toggle.configure(text="■  Stop spam", fg=self._o.RED)
+            else:
+                self._toggle.configure(text="Start spam", fg=self._o.TEXT)
+        except tk.TclError:
+            return
+        self.window.after(300, self._refresh_toggle)
 
     def _rescale(self, scale):
         self._o.scale = scale
@@ -4418,10 +4491,13 @@ class SpamEditor:
 
     def _build(self):
         o, top = self._o, self.window
-        o._header(top, "SpamEdit", self.close)
+        o._header(top, "Spam", self.close)
 
         body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
         body.pack(fill="x")
+        # Start/Stop the spamming right here - Spam and SpamEdit are one window.
+        self._toggle = o._button(body, "Start spam", spam, primary=True)
+        self._toggle.pack(fill="x", pady=(0, o._px(8)))
         tk.Label(body, text="Keys, pressed in this order", bg=o.BG, fg=o.LABEL,
                  font=o._font(9)).pack(anchor="w")
         grid = tk.Frame(body, bg=o.BG)
@@ -4567,7 +4643,7 @@ class MirrorEditor:
         mirror_editor_open.set()  # MIRROR pauses while you type here
 
         top = self.window = tk.Toplevel(overlay.root)
-        top.title("MirrorEdit")
+        top.title("Dualplay")
         top.overrideredirect(True)
         top.attributes("-topmost", True)
         top.attributes("-alpha", OVERLAY_ALPHA)
@@ -4582,6 +4658,19 @@ class MirrorEditor:
         root = overlay.root
         top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
         top.after(50, top.focus_force)
+        self._refresh_toggle()
+
+    def _refresh_toggle(self):
+        if not self.window.winfo_exists():
+            return
+        try:
+            if mirror_on.is_set():
+                self._toggle.configure(text="■  Stop dualplay", fg=self._o.RED)
+            else:
+                self._toggle.configure(text="Start dualplay", fg=self._o.TEXT)
+        except tk.TclError:
+            return
+        self.window.after(300, self._refresh_toggle)
 
     def _rescale(self, scale):
         self._o.scale = scale
@@ -4593,11 +4682,14 @@ class MirrorEditor:
 
     def _build(self):
         o, top = self._o, self.window
-        o._header(top, "MirrorEdit", self.close)
+        o._header(top, "Dualplay", self.close)
         settings = mirror_settings.get()
 
         body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
         body.pack(fill="x")
+        # Start/Stop dualplay here - Mirror and MirrorEdit are one window now.
+        self._toggle = o._button(body, "Start dualplay", self.toggle, primary=True)
+        self._toggle.pack(fill="x", pady=(0, o._px(8)))
         tk.Label(body, text="Keys to copy", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(anchor="w")
         self._keys_var = tk.StringVar(value=settings["keys"])
         self._keys_entry = tk.Entry(body, textvariable=self._keys_var, bg=o.FIELD, fg=o.TEXT,
@@ -4732,6 +4824,14 @@ class MirrorEditor:
                 save_mirror_settings(settings)
             except OSError as e:
                 print(f"MIRROREDIT: could not save the settings: {e}")
+
+    def toggle(self):
+        """Start/Stop dualplay from inside the window (same as the old Mirror
+        button): turn it off, or on once someone is ticked to copy to."""
+        if not mirror_on.is_set() and not mirror_followers(game_hwnd()):
+            print("DUALPLAY: tick a character below to copy to first.")
+            return
+        mirror()
 
     def lift(self):
         self.window.lift()
@@ -6579,7 +6679,7 @@ class Overlay:
         self._values = {}
         # Admin / License are hidden (the license expiry check still runs; _set
         # just skips rows that aren't shown).
-        rows = ("Clicker", "Clicks", "Screenshot")
+        rows = ("Clicker", "Clicks")  # Screenshot counter hidden
         if not SHOW_START:  # the clicker can't be started, so its rows are hidden too
             rows = rows[2:]
         for row, name in enumerate(rows):
@@ -6609,8 +6709,9 @@ class Overlay:
         self._toggle_button = self._button(row, "", clicker_state.toggle, primary=True)
         if SHOW_START:
             self._toggle_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        # Spam sits where Start was, green like it.
-        self._spam_button = self._button(row, "Spam", spam, primary=True)
+        # Spam sits where Start was, green like it. One button now: it opens the
+        # Spam window (keys, speed and Start/Stop together - Spam + SpamEdit merged).
+        self._spam_button = self._button(row, "Spam", self.open_spam_editor, primary=True)
         self._spam_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
         self._button(row, "Quit", self.quit, dim=True).pack(side="left")
 
@@ -6623,8 +6724,7 @@ class Overlay:
 
         extras = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
         extras.pack(fill="x", pady=(0, self._px(6)))
-        self._button(extras, "SpamEdit", self.open_spam_editor).pack(
-            side="left", fill="x", expand=True, padx=(0, gap))
+        # SpamEdit merged into the Spam button above.
         self._walk_button = self._button(extras, "2 spots", autowalk)
         if SHOW_TWO_SPOTS:
             self._walk_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
@@ -6636,14 +6736,9 @@ class Overlay:
         fight = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
         fight.pack(fill="x", pady=(0, self._px(8)))
         extras.pack_configure(pady=(0, gap))
-        self._retaliate_button = self._button(fight, "Retaliate", retaliate)
-        self._retaliate_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._ress_button = self._button(fight, "A. Ress", auto_ress)
-        self._ress_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._party_button = self._button(fight, "A. Party", auto_party)
-        self._party_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._party_ress_button = self._button(fight, "P. Ress", party_ress)
-        self._party_ress_button.pack(side="left", fill="x", expand=True)
+        # Retaliate / A. Ress / A. Party / P. Ress live in the Actions popup now.
+        self._actions_button = self._button(fight, "Actions", self.open_actions)
+        self._actions_button.pack(side="left", fill="x", expand=True)
         walk = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
         walk.pack(fill="x", pady=(0, self._px(8)))
         fight.pack_configure(pady=(0, gap))
@@ -6656,10 +6751,9 @@ class Overlay:
         mirroring = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
         mirroring.pack(fill="x", pady=(0, self._px(8)))
         walk.pack_configure(pady=(0, gap))
-        self._mirror_button = self._button(mirroring, "Mirror", self.toggle_mirror)
+        # Mirror + MirrorEdit are one Dualplay button now (Start/Stop is inside).
+        self._mirror_button = self._button(mirroring, "Dualplay", self.open_mirror_editor)
         self._mirror_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(mirroring, "MirrorEdit", self.open_mirror_editor).pack(
-            side="left", fill="x", expand=True, padx=(0, gap))
         self._button(mirroring, "Radar", self.open_watch).pack(side="left", fill="x", expand=True)
         self._roam_button = self._button(extras, "Auto-roam", auto_roam)
         if SHOW_AUTO_ROAM:
@@ -6773,6 +6867,16 @@ class Overlay:
     def _mirror_editor_closed(self):
         self._mirror_editor = None
 
+    def open_actions(self):
+        """ACTIONS button: Retaliate / A. Ress / A. Party / P. Ress toggles."""
+        if getattr(self, "_actions_window", None):
+            self._actions_window.lift()
+        else:
+            self._actions_window = ActionsWindow(self, on_close=self._actions_closed)
+
+    def _actions_closed(self):
+        self._actions_window = None
+
     def open_routes(self):
         """ROUTES button: Spots and Paths together, as two tabs in one window."""
         if getattr(self, "_routes_window", None):
@@ -6867,18 +6971,21 @@ class Overlay:
             self._set("License", "last day" if days_left == 0 else
                       f"{days_left} day{'s' if days_left != 1 else ''} left",
                       self.RED if days_left <= 3 else self.TEXT)
-        for button, on, label in ((self._party_button, party_on, "A. Party"),
-                                  (self._party_ress_button, party_ress_on, "P. Ress"),
-                                  (self._ress_button, ress_on, "A. Ress"),
-                                  (self._retaliate_button, retaliate_on, "Retaliate"),
-                                  (self._walk_button, autowalk_on, "2 spots"),
-                                  (self._roam_button, roam_on, "Auto-roam"),
-                                  (self._mirror_button, mirror_on, "Mirror"),
-                                  (self._spam_button, spam_on, "Spam")):
+        for button, on, label in ((self._walk_button, autowalk_on, "2 spots"),
+                                  (self._roam_button, roam_on, "Auto-roam")):
             if on.is_set():
                 button.configure(text=f"■  Stop {label.lower()}", fg=self.RED)
             else:
                 button.configure(text=label, fg=self.TEXT)
+        # Spam and Dualplay open a window (Start/Stop is inside), so show on-state
+        # with a dot rather than a "Stop" label that wouldn't stop anything.
+        self._spam_button.configure(text="Spam  ●" if spam_on.is_set() else "Spam")
+        self._mirror_button.configure(text="Dualplay  ●" if mirror_on.is_set() else "Dualplay",
+                                      fg=self.RED if mirror_on.is_set() else self.TEXT)
+        # Actions button: how many of its four toggles are on.
+        n_actions = sum(ev.is_set() for ev in (retaliate_on, ress_on, party_on, party_ress_on))
+        self._actions_button.configure(text=f"Actions ({n_actions})" if n_actions else "Actions",
+                                       fg=self.RED if n_actions else self.TEXT)
         # AUTO WALK and PATROL share one walker: show which one is on.
         for button, mode, label in ((self._geowalk_button, "explore", "Auto Walk"),
                                     (self._patrol_button, "patrol", "Patrol")):
@@ -6902,7 +7009,7 @@ class Overlay:
                   root.winfo_width(), root.winfo_height())]
         for window in (self._names_editor, self._scan_window, self._instances,
                        self._spam_editor, self._mirror_editor, self._phone_window,
-                       getattr(self, "_routes_window", None),
+                       getattr(self, "_routes_window", None), getattr(self, "_actions_window", None),
                        getattr(self, "_zone_window", None), getattr(self, "_watch_window", None)):
             if window:
                 rects.append(window.rect())
