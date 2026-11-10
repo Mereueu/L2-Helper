@@ -546,6 +546,16 @@ NAME_MEMORY_INTERVAL = 3.0      # seconds between reading each game's own name f
 # characters without typing, and names any of them that come near.
 known_character_cids = {}
 
+# Named radar: a cid->name map of every object the client knows (players and
+# NPCs), rebuilt by a periodic read-only memory scan while the Radar is open,
+# and the nearby named list derived from it each tick.
+NAME_MAP_INTERVAL = 20.0        # seconds between full object-name scans (heavy ~5s)
+RADAR_LIST_RADIUS = 3000.0      # how far to list named objects in the Radar
+object_names = {}               # cid(int) -> name, from the memory scan
+_object_names_lock = threading.Lock()
+nearby_named_list = LatestValue()  # [(dist, name, is_player)] for the Radar, or None
+radar_open = LatestValue()      # True while a Radar window is open (gates the scan)
+
 
 def _load_watched():
     try:
@@ -1278,9 +1288,16 @@ def watch_add_target():
 
 
 def watch_add_name(name):
-    """Resolve a player's object id from their name via memory, so the Radar can
-    watch them without targeting. Returns the cid or None (not visible / memory
-    off). A memory scan - call it off the UI thread."""
+    """Resolve a player's object id from their name, so the Radar can watch them
+    without targeting. Uses the named-radar map first (instant); falls back to a
+    one-off memory scan. Returns the cid or None (not visible / memory off)."""
+    try:
+        with _object_names_lock:
+            for cid, nm in object_names.items():
+                if nm == name:
+                    return cid
+    except Exception:
+        pass
     try:
         reader = _game_reader()
         if reader is None:
@@ -1288,6 +1305,38 @@ def watch_add_name(name):
         return reader.cid_for_name(name)
     except Exception:
         return None
+
+
+def named_radar_loop(stop_event):
+    """While the Radar is open, keep a cid->name map of known objects fresh (a
+    periodic read-only scan) and publish the nearby named list for the Radar.
+    The scan is heavy, so it runs only when the Radar is open and only every
+    NAME_MAP_INTERVAL seconds; the nearby list itself is cheap each tick."""
+    global object_names
+    last_scan = 0.0
+    while not stop_event.is_set():
+        try:
+            if not radar_open.get():
+                nearby_named_list.set(None)
+            else:
+                reader = _game_reader()
+                if reader is None:
+                    nearby_named_list.set(None)
+                else:
+                    now = time.monotonic()
+                    if now - last_scan >= NAME_MAP_INTERVAL or not object_names:
+                        m = reader.enumerate_names()
+                        if m:
+                            with _object_names_lock:
+                                object_names = m
+                            print(f"RADAR: named {len(m)} objects from memory.")
+                        last_scan = now
+                    with _object_names_lock:
+                        snap = object_names
+                    nearby_named_list.set(reader.nearby_named(snap, radius=RADAR_LIST_RADIUS))
+        except Exception:
+            pass
+        stop_event.wait(PLAYER_WATCH_INTERVAL)
 
 
 def name_from_memory(hwnd):
@@ -4334,6 +4383,7 @@ class WatchWindow:
         top.bind("<Escape>", lambda _e: self.close())
         self._o = ScaledTheme(overlay, layout_value("watch", OVERLAY_SCALE))
         self._shown = None
+        radar_open.set(True)
         self._build()
         root = overlay.root
         top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
@@ -4381,6 +4431,11 @@ class WatchWindow:
         self._near = tk.Label(body, text="", bg=o.BG, fg=o.DIM, font=o._font(8),
                               wraplength=o._px(290), justify="left")
         self._near.pack(anchor="w", pady=(o._px(4), 0))
+        tk.Label(body, text="Nearby (from memory):", bg=o.BG, fg=o.LABEL,
+                 font=o._font(8)).pack(anchor="w", pady=(o._px(6), 0))
+        self._list = tk.Label(body, text="scanning…", bg=o.BG, fg=o.DIM, font=o._font(8),
+                              wraplength=o._px(290), justify="left")
+        self._list.pack(anchor="w")
         buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
         buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
         o._button(buttons, "Done", self.close).pack(fill="x")
@@ -4475,6 +4530,19 @@ class WatchWindow:
             self._near.configure(text="NEAR NOW: " + ", ".join(f"{n} {d:.0f}u" for n, d in near), fg=th.RED)
         else:
             self._near.configure(text="none near", fg=th.DIM)
+        named = nearby_named_list.get()
+        if named is None:
+            self._list.configure(text="scanning…", fg=th.DIM)
+        elif not named:
+            self._list.configure(text="nothing named nearby", fg=th.DIM)
+        else:
+            shown = named[:12]
+            text = ", ".join(
+                f"{nm}{' (you)' if cid in known_character_cids else ''} {d:.0f}u"
+                for d, nm, _isp, cid in shown)
+            if len(named) > len(shown):
+                text += f",  +{len(named) - len(shown)} more"
+            self._list.configure(text=text, fg=th.TEXT)
         self.window.after(500, self._refresh)
 
     def lift(self):
@@ -4485,6 +4553,7 @@ class WatchWindow:
         return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
 
     def close(self):
+        radar_open.set(False)
         self.window.destroy()
         self._on_close()
 
@@ -9281,6 +9350,7 @@ def main():
         start_background(target_memory_loop, "target-memory"),
         start_background(name_memory_loop, "name-memory"),
         start_background(player_watch_loop, "player-watch"),
+        start_background(named_radar_loop, "named-radar"),
         start_background(spam_loop, "spam"),
         start_background(mirror_loop, "mirror"),
         start_background(mirror_ress_loop, "mirror-ress"),

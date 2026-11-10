@@ -704,6 +704,72 @@ class Reader:
         self._cid_names[cid] = found
         return found
 
+    def enumerate_names(self):
+        """{creature id: name} for every object the client currently knows
+        (players and NPCs), from a read-only, numpy-vectorised scan of the
+        object-record pool (cid at +0; the name is an FString pointer at +0xc8
+        with its length at +0xcc, twinned at +0xd4/+0xd8). Heavy (~a few
+        seconds) - call it periodically, not every frame. {} if numpy is
+        missing or nothing matched."""
+        try:
+            import numpy as np
+        except Exception:
+            return {}
+        LO, HI = 0x40000000, 0x60000000          # observed object-id range
+        PLO, PHI = 0x00100000, 0x7FFFFFFF         # plausible pointer range
+        I_P1, I_L1, I_P2, I_L2 = 0x32, 0x33, 0x35, 0x36  # 0xc8,0xcc,0xd4,0xd8 / 4
+        SPAN = 0xe0
+        out = {}
+        CH = 32 << 20
+        for base, size in self._iter_regions():
+            off = 0
+            while off < size:
+                buf = self.read(base + off, min(CH + SPAN, size - off))
+                if buf and len(buf) >= SPAN:
+                    a = np.frombuffer(buf, np.uint32, count=len(buf) // 4)
+                    M = len(a) - (SPAN // 4)
+                    if M > 0:
+                        cid = a[0:M]; p1 = a[I_P1:I_P1 + M]; l1 = a[I_L1:I_L1 + M]
+                        p2 = a[I_P2:I_P2 + M]; l2 = a[I_L2:I_L2 + M]
+                        mask = ((cid >= LO) & (cid < HI) & (l1 >= 1) & (l1 <= 24)
+                                & (l1 == l2) & (p1 > PLO) & (p1 < PHI)
+                                & (p2 > PLO) & (p2 < PHI))
+                        for i in np.nonzero(mask)[0]:
+                            n1 = self._name_at(int(a[i + I_P1]))
+                            if n1 and n1 == self._name_at(int(a[i + I_P2])):
+                                out[int(a[i])] = n1
+                off += CH
+        return out
+
+    def nearby_named(self, names, radius=None):
+        """[(distance, name, is_player, cid)] for spawned actors whose cid is in
+        the `names` map (cid->name, e.g. from enumerate_names), nearest first.
+        Cheap: no scan, just the live actor list."""
+        me = self.character()
+        if not me:
+            return []
+        my_class = self.read_ptr(me)
+        loc = self.location()
+        if not loc:
+            return []
+        out = []
+        for a in self.actors():
+            cid = self._i(a + ACTOR_CID_OFF)
+            if cid in (None, -1, 0):
+                continue
+            nm = names.get(cid & 0xFFFFFFFF)
+            if not nm:
+                continue
+            b = self.read(a + self.pos_off, 12)
+            if not b:
+                continue
+            d = math.dist(struct.unpack("<fff", b)[:2], loc[:2])
+            if radius is not None and d > radius:
+                continue
+            out.append((d, nm, self.read_ptr(a) == my_class, cid & 0xFFFFFFFF))
+        out.sort(key=lambda t: t[0])
+        return out
+
     def target_cid(self):
         """The current target's creature id (object id), or None."""
         t = self.target()
