@@ -1277,6 +1277,19 @@ def watch_add_target():
         return None
 
 
+def watch_add_name(name):
+    """Resolve a player's object id from their name via memory, so the Radar can
+    watch them without targeting. Returns the cid or None (not visible / memory
+    off). A memory scan - call it off the UI thread."""
+    try:
+        reader = _game_reader()
+        if reader is None:
+            return None
+        return reader.cid_for_name(name)
+    except Exception:
+        return None
+
+
 def name_from_memory(hwnd):
     """This game window's own character name straight from its memory (no OCR,
     no bringing it to the front), or None. Also records its cid->name so the
@@ -4331,10 +4344,11 @@ class WatchWindow:
         o._header(top, "Radar", self.close)
         body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
         body.pack(fill="x")
-        tk.Label(body, text="Target a player and Add. Your own characters are named "
-                            "automatically; for anyone else, type a name first. You're "
-                            "warned (beep + red banner) when a listed player comes within "
-                            "the warn distance.",
+        tk.Label(body, text="Add a player two ways: target them and Add (your own "
+                            "characters name themselves; for anyone else type a name), "
+                            "or just type a name and Add while they're in sight - the "
+                            "name is matched from memory. You're warned (beep + red "
+                            "banner) when a listed player comes within the warn distance.",
                  bg=o.BG, fg=o.LABEL, font=o._font(8), wraplength=o._px(290),
                  justify="left").pack(anchor="w")
         self._tgt = tk.Label(body, text="", bg=o.BG, fg=o.DIM, font=o._font(8))
@@ -4372,18 +4386,46 @@ class WatchWindow:
         o._button(buttons, "Done", self.close).pack(fill="x")
 
     def _add(self):
+        th = self._o
+        typed = self._name.get().strip()
         got = watch_add_target()
-        if not got:
-            self._tgt.configure(text="no player targeted (or memory off)", fg=self._o.RED); return
-        # A name you typed wins; otherwise use the name read from that character's
-        # own client (your own characters are named automatically, no typing).
-        name = self._name.get().strip() or known_character_cids.get(got[0], "")
-        if not name:
-            self._tgt.configure(text="unknown player - type a name", fg=self._o.RED); return
-        watched_players[str(got[0])] = name
-        _save_watched()
-        self._name.delete(0, "end")
-        self._shown = None
+        if got:
+            # A player is targeted: a typed name wins, else the name read from
+            # that character's own client (your own characters name themselves).
+            name = typed or known_character_cids.get(got[0], "")
+            if not name:
+                self._tgt.configure(text="unknown player - type a name", fg=th.RED); return
+            watched_players[str(got[0])] = name
+            _save_watched()
+            self._name.delete(0, "end")
+            self._shown = None
+            return
+        if not typed:
+            self._tgt.configure(text="target a player, or type a name and Add", fg=th.RED); return
+        # No target: find the typed name in memory (must be in sight). Scanning
+        # takes a moment, so do it off the UI thread.
+        self._tgt.configure(text=f"finding {typed}…", fg=th.DIM)
+
+        def worker():
+            cid = watch_add_name(typed)
+
+            def done():
+                if not self.window.winfo_exists():
+                    return
+                if not cid:
+                    self._tgt.configure(text=f"{typed} not found - be in sight of them", fg=th.RED)
+                else:
+                    watched_players[str(cid)] = typed
+                    _save_watched()
+                    self._name.delete(0, "end")
+                    self._shown = None
+                    self._tgt.configure(text=f"added {typed}", fg=th.GREEN)
+            try:
+                self.window.after(0, done)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, name="watch-resolve", daemon=True).start()
 
     def _save_dist(self):
         try:

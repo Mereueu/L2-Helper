@@ -713,6 +713,79 @@ class Reader:
         """The current target's name (player or NPC), or None. Read-only."""
         return self.name_for_cid(self.target_cid())
 
+    def _record_name(self, rec):
+        """If `rec` is an object record, its name (both name fields agree), else
+        None."""
+        n1 = self._name_at(self.read_ptr(rec + OBJ_NAME_OFF))
+        return n1 if n1 and n1 == self._name_at(self.read_ptr(rec + OBJ_NAME_OFF2)) else None
+
+    def _actor_cids(self):
+        """The creature ids of every spawned actor right now (a set)."""
+        out = set()
+        for a in self.actors():
+            c = self._i(a + ACTOR_CID_OFF)
+            if c not in (None, 0, -1):
+                out.add(c & 0xFFFFFFFF)
+        return out
+
+    def cid_for_name(self, name):
+        """The creature id (object id) of a currently-visible object named
+        `name`, or None. Finds the name string, then the object record that
+        points to it (name at +0xc8/+0xd4, cid at +0), and accepts the cid only
+        if it belongs to a live actor - that rejects coincidental id-value
+        collisions and stale records. Read-only, but a memory scan: call it when
+        adding a watch, not in a tight loop."""
+        if not name:
+            return None
+        nb = name.encode("utf-16-le")
+        # the name string's address(es), null-terminated (whole names only)
+        saddrs = []
+        for base, size in self._iter_regions():
+            off = 0
+            while off < size:
+                chunk = min(size - off, 1 << 20)
+                b = self.read(base + off, chunk)
+                if b:
+                    i = b.find(nb)
+                    while i != -1:
+                        a = base + off + i
+                        if self.read(a + len(nb), 2) == b"\x00\x00":
+                            saddrs.append(a)
+                        i = b.find(nb, i + 1)
+                off += chunk
+                if len(saddrs) >= 4000:
+                    break
+            if len(saddrs) >= 4000:
+                break
+        if not saddrs:
+            return None
+        live = self._actor_cids()
+        keys = {struct.pack("<I", s) for s in saddrs}
+        # a pointer to one of those strings that is a record's name field, whose
+        # record's cid is a live actor
+        for base, size in self._iter_regions():
+            off = 0
+            while off < size:
+                chunk = min(size - off, 1 << 20)
+                b = self.read(base + off, chunk)
+                if b:
+                    for key in keys:
+                        i = b.find(key)
+                        while i != -1:
+                            pa = base + off + i
+                            if pa % 4 == 0:
+                                for fo in (OBJ_NAME_OFF, OBJ_NAME_OFF2):
+                                    rec = pa - fo
+                                    cb = self.read(rec, 4)
+                                    if not cb:
+                                        continue
+                                    cid = struct.unpack("<I", cb)[0]
+                                    if cid in live and self._record_name(rec) == name:
+                                        return cid
+                            i = b.find(key, i + 1)
+                off += chunk
+        return None
+
     # -- the level's actor list (what's nearby)
     def _i(self, addr):
         b = self.read(addr, 4)
