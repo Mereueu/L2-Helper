@@ -72,6 +72,15 @@ ACTOR_MAXHP_OFF = 0x218  # actor + this = max HP (float)
 NAME_MODULE = "ncoverlay_helper32.dll"
 NAME_RVA = 0x32e268
 
+# Any object's name by its creature id: the client keeps a per-object record
+# whose first dword is the creature id and which points to the object's name (a
+# wide string) at TWO fields, 0xc8 and 0xd4, both holding the same name. Found
+# by scanning for the id (read-only), since the record isn't reachable from the
+# actor. Requiring both fields to agree rejects coincidental id-value matches.
+# Same layout for players and NPCs.
+OBJ_NAME_OFF = 0xc8
+OBJ_NAME_OFF2 = 0xd4
+
 MODULE = "Engine.dll"
 # The exported symbols we need: (our key, name substrings all present in the
 # mangled export). C++ methods are MSVC-mangled in the export table, so we
@@ -183,6 +192,7 @@ class Reader:
         self._export_table = []  # (name, rva) from the file, for optional lookups
         self.level_off = None  # controller + this = ULevel (found by the pawn-membership scan)
         self._name_base = None  # cached base of NAME_MODULE (0 = looked, not loaded)
+        self._cid_names = {}  # creature id -> resolved name (incl. None misses)
 
     # -- open / close
     def __enter__(self):
@@ -620,6 +630,88 @@ class Reader:
         """This client's own character creature id, or None."""
         ch = self.character()
         return self._i(ch + ACTOR_CID_OFF) if ch else None
+
+    # -- resolve any object's name (player or NPC) from its creature id.
+    # The client keeps a per-object record in the heap whose first dword is the
+    # creature id and which holds a pointer to the object's name (a wide string)
+    # at OBJ_NAME_OFF. The record isn't reachable from the actor, so it's found
+    # by scanning committed memory for the id - read-only, no injection. Names
+    # are cached per id so the scan runs only once per new object.
+    def _iter_regions(self):
+        """(base, size) of every committed, readable, non-guarded region."""
+        addr = 0
+        mbi = MEMORY_BASIC_INFORMATION()
+        while addr < 0x7FFF0000:
+            if not k32.VirtualQueryEx(self.h, ctypes.c_void_p(addr),
+                                      ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                break
+            base = mbi.BaseAddress or 0
+            size = mbi.RegionSize or 0x1000
+            prot = mbi.Protect & 0xFF
+            if mbi.State == MEM_COMMIT and (prot & READABLE) and not (prot & PAGE_GUARD):
+                yield base, size
+            addr = base + size
+
+    def _name_at(self, p):
+        """A name-looking wide string at pointer `p`, or None."""
+        if not p:
+            return None
+        b = self.read(p, 50)
+        if not b:
+            return None
+        s = b.decode("utf-16-le", "replace").split("\x00", 1)[0]
+        if 1 <= len(s) <= 24 and any(c.isalpha() for c in s) \
+                and all(c.isalnum() or c in " _-'" for c in s):
+            return s
+        return None
+
+    def name_for_cid(self, cid):
+        """The name of the object (player or NPC) with creature id `cid`, read
+        from the client's per-object record (first dword = cid, name pointer at
+        OBJ_NAME_OFF). None if it can't be found. Cached per id; the first
+        lookup of an id does a full read-only memory scan (~0.2-2.5 s)."""
+        if cid is None:
+            return None
+        cid &= 0xFFFFFFFF
+        if cid in self._cid_names:
+            return self._cid_names[cid]
+        needle = struct.pack("<I", cid)
+        found = None
+        for base, size in self._iter_regions():
+            off = 0
+            while off < size and found is None:
+                chunk = min(size - off, 1 << 20)
+                b = self.read(base + off, chunk)
+                if b:
+                    i = b.find(needle)
+                    while i != -1:
+                        a = base + off + i
+                        if a % 4 == 0:
+                            # A real object record names the object at both
+                            # fields; require them to agree so a chance id-value
+                            # collision (which rarely has two matching names)
+                            # can't yield a wrong name.
+                            n1 = self._name_at(self.read_ptr(a + OBJ_NAME_OFF))
+                            if n1 and n1 == self._name_at(self.read_ptr(a + OBJ_NAME_OFF2)):
+                                found = n1
+                                break
+                        i = b.find(needle, i + 1)
+                off += chunk
+            if found is not None:
+                break
+        if len(self._cid_names) > 4000:
+            self._cid_names.clear()
+        self._cid_names[cid] = found
+        return found
+
+    def target_cid(self):
+        """The current target's creature id (object id), or None."""
+        t = self.target()
+        return self._i(t + ACTOR_CID_OFF) if t else None
+
+    def target_name(self):
+        """The current target's name (player or NPC), or None. Read-only."""
+        return self.name_for_cid(self.target_cid())
 
     # -- the level's actor list (what's nearby)
     def _i(self, addr):

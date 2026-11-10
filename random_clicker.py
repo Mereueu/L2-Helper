@@ -1208,7 +1208,11 @@ def target_memory_loop(stop_event):
             if reader is None:
                 target_mem.set(None)  # no memory: let OCR drive the display
             elif reader.has_target():
-                target_mem.set({"id": reader.target_type()})
+                try:
+                    name = reader.target_name()  # cached per cid; scans on a new target
+                except Exception:
+                    name = None
+                target_mem.set({"id": reader.target_type(), "name": name})
             else:
                 target_mem.set({"id": None})  # memory on, nothing selected
         except Exception:
@@ -6937,8 +6941,10 @@ class Overlay:
                 self._set("Target", f"⚠ {watched[0][0]} {watched[0][1]:.0f}u", self.RED)
             else:
                 self._set("Target", f"⚠ {len(watched)} players near (see below)", self.RED)
-        elif mem is not None:  # memory drives the target display - just the ID, no OCR
-            if mem.get("id"):
+        elif mem is not None:  # memory drives the target display (name, else ID)
+            if mem.get("name"):
+                self._set("Target", mem["name"], self.GOLD)
+            elif mem.get("id"):
                 self._set("Target", f"ID {mem['id']}", self.GOLD)
             else:
                 self._set("Target", "none", self.DIM)
