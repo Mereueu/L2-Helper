@@ -4861,7 +4861,7 @@ class MirrorEditor:
                        activebackground=o.FIELD, selectcolor=o.BG, fg=o.DIM, bd=0, highlightthickness=0,
                        font=o._font(8), command=self._changed).grid(
             row=len(names) + 2, column=2, columnspan=2, sticky="e")
-        tk.Label(body, text="The game you turn Mirror on in is the main one: only keys pressed "
+        tk.Label(body, text="The game you start Dualplay in is the main one: only keys pressed "
                             "there are copied, and never back to itself. Names are read from "
                             "each game, so they show without switching to it.",
                  bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300),
@@ -4879,11 +4879,11 @@ class MirrorEditor:
         self._ress_var.trace_add("write", lambda *_a: self._changed())
         o._button(ress, "Test /target", self._test_target).pack(side="right")
         order = party_positions(game_hwnd())
-        tk.Label(body, text="Party window order, from Edit CP: "
+        tk.Label(body, text="Party window order, from CP: "
                             + (", ".join(f"{i}. {n}" for i, n in enumerate(order, 1)) or "no names saved"),
                  bg=o.BG, fg=o.GOLD, font=o._font(8), wraplength=o._px(300),
                  justify="left").pack(anchor="w", pady=(o._px(4), 0))
-        self._test_note = tk.Label(body, text="While Mirror is on, keep the main game in front. When someone's "
+        self._test_note = tk.Label(body, text="While Dualplay is on, keep the main game in front. When someone's "
                                               "name goes grey, the healer types /target and presses this key.",
                                    bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(300), justify="left")
         self._test_note.pack(anchor="w", pady=(o._px(3), 0))
@@ -5287,21 +5287,24 @@ def switch_to_game(hwnd):
 
 
 class InstancesSidebar:
-    """MULTIBAR sidebar: a dark, modern column at the right edge of the
-    screen with a live preview of every game window (drawn by Windows itself,
-    like the taskbar previews). Click a preview to switch to that game; the
-    game you're on has a copper frame and dot."""
+    """MULTIVIEW sidebar: a column at the right edge of the screen with a
+    live preview of every game window (drawn by Windows itself, like the
+    taskbar previews). Click a preview to switch to that game; the game you're
+    on has an accent frame, an accent number badge and "Active" beside its
+    name."""
 
-    # Its own darker, flatter look (not the game-window style of the menu).
-    BG = "#0e0f11"
-    TILE = "#16171a"
-    EDGE = "#24262b"  # tile frame
-    HOVER = "#4a4e57"  # tile frame under the mouse
-    LINE = "#1d1f23"  # under the title
-    ACCENT = "#d08a4e"  # copper, like the logo
-    TEXT = "#e8e8ea"
-    SOFT = "#b4b7bf"  # names of the other games
-    MUTED = "#6f727b"
+    # The same palette as the main panel.
+    BG = "#15171b"
+    TILE = "#1c1f25"
+    EDGE = "#2a2d34"  # tile frame
+    HOVER = "#4a505c"  # tile frame under the mouse
+    LINE = "#23262c"  # under the title
+    ACCENT = "#c9a25a"  # the active game
+    ON_ACCENT = "#2a1f08"  # text on the accent
+    GOLD = "#e0bd7a"
+    TEXT = "#eceef2"
+    SOFT = "#c4c8d0"  # names of the other games
+    MUTED = "#8b919c"
     FONT = "Segoe UI"
 
     def __init__(self, overlay, on_close):
@@ -5318,20 +5321,49 @@ class InstancesSidebar:
         top.configure(bg=self.BG, highlightthickness=1,
                       highlightbackground=self.EDGE, highlightcolor=self.EDGE)
 
-        header = tk.Frame(top, bg=self.BG, padx=o._px(12), pady=o._px(8))
+        # It is docked to the right edge of the screen. The chevron strip on its
+        # left tucks it away into the edge (it slides out to the right, leaving
+        # just a small chevron tab) and brings it back - like the taskbar's
+        # "Show hidden icons".
+        self._collapsed = False
+        self._slide_after = None
+        self._chevrons = ("\uE76C", "\uE76B") if o.ICON_FONT else ("\u203A", "\u2039")
+        chevron_font = (o.ICON_FONT, -o._px(11)) if o.ICON_FONT else (self.FONT, -o._px(16))
+        self._handle = tk.Label(top, text=self._chevrons[0], bg=self.TILE, fg=self.SOFT,
+                                font=chevron_font, cursor="hand2", padx=o._px(5), bd=0)
+        self._handle.pack(side="left", fill="y")
+        self._handle.bind("<Button-1>", lambda _e: self.toggle_collapsed())
+        self._handle.bind("<Enter>", lambda _e: self._handle.configure(fg=self.GOLD))
+        self._handle.bind("<Leave>", lambda _e: self._handle.configure(fg=self.SOFT))
+        content = tk.Frame(top, bg=self.BG)
+        content.pack(side="left", fill="both", expand=True)
+
+        header = tk.Frame(content, bg=self.BG, padx=o._px(12), pady=o._px(8))
         header.pack(fill="x")
-        title = tk.Label(header, text="MULTIVIEW", bg=self.BG, fg=self.TEXT,
-                         font=(self.FONT, -o._px(12), "bold"))
+        top.after(60, lambda: round_window_corners(top))
+        title = tk.Label(header, text="MultiView", bg=self.BG, fg=self.TEXT,
+                         font=(self.FONT, -o._px(14), "bold"))
         title.pack(side="left")
         self._count = tk.Label(header, text="", bg=self.BG, fg=self.MUTED,
                                font=(self.FONT, -o._px(11)))
         self._count.pack(side="left", padx=(o._px(8), 0))
-        # Drag the title bar to move it; where you leave it is remembered (its
-        # top right corner, so it keeps its place when it grows or shrinks).
-        o._make_draggable(top, header, title, self._count)
+        # Drag the title bar up or down along the edge; where you leave it is
+        # remembered.
+        grab = [0]
+
+        def drag_start(event):
+            grab[0] = event.y_root - top.winfo_y()
+
+        def drag_move(event):
+            _, screen_h = screen_size()
+            y = min(max(0, event.y_root - grab[0]), max(0, screen_h - top.winfo_height()))
+            top.geometry(f"+{top.winfo_x()}+{y}")
+
         for handle in (header, title, self._count):
-            handle.bind("<ButtonRelease-1>", lambda _e: self._save_position(), add="+")
-            handle.configure(cursor="fleur")
+            handle.bind("<ButtonPress-1>", drag_start)
+            handle.bind("<B1-Motion>", drag_move)
+            handle.bind("<ButtonRelease-1>", lambda _e: self._save_position())
+            handle.configure(cursor="sb_v_double_arrow")
         saved = _layout.get("multibar_position")
         self._position = tuple(saved) if isinstance(saved, list) and len(saved) == 2 else None
         close = tk.Label(header, text="✕", bg=self.BG, fg=self.MUTED, cursor="hand2",
@@ -5340,9 +5372,9 @@ class InstancesSidebar:
         close.bind("<Button-1>", lambda _e: self.close())
         close.bind("<Enter>", lambda _e: close.configure(fg=self.TEXT))
         close.bind("<Leave>", lambda _e: close.configure(fg=self.MUTED))
-        tk.Frame(top, bg=self.LINE, height=1).pack(fill="x")
+        tk.Frame(content, bg=self.LINE, height=1).pack(fill="x")
 
-        self._body = tk.Frame(top, bg=self.BG, padx=o._px(10), pady=o._px(10))
+        self._body = tk.Frame(content, bg=self.BG, padx=o._px(10), pady=o._px(10))
         self._body.pack(fill="both", expand=True)
         top.update_idletasks()
         self._dest = user32.GetParent(top.winfo_id())
@@ -5359,6 +5391,55 @@ class InstancesSidebar:
                                 "multibar", INSTANCE_PREVIEW_WIDTH_RANGE, step=10, corner="sw")
         self._poll()
         self._start_discovery()
+    def _dock_x(self):
+        """Where the window's left edge belongs: flush with the right edge of
+        the screen, or - tucked away - with only the chevron strip showing."""
+        top = self.window
+        screen_w, _ = screen_size()
+        if self._collapsed:
+            return screen_w - (self._handle.winfo_width() + 1)
+        return screen_w - max(top.winfo_width(), top.winfo_reqwidth())
+
+    def _clip_to_tab(self, clip):
+        """Tucked away, show only a small tab round the chevron instead of a
+        strip as tall as the whole bar (clip=False: the whole window again)."""
+        try:
+            region = 0
+            if clip:
+                top, tab = self.window, self._o._px(48)
+                mid = top.winfo_height() // 2
+                region = ctypes.windll.gdi32.CreateRectRgn(
+                    0, max(0, mid - tab // 2), self._handle.winfo_width() + 2, mid + tab // 2)
+            user32.SetWindowRgn(wt.HWND(self._dest), wt.HANDLE(region), True)
+            if not clip:
+                round_window_corners(self.window)
+        except Exception:
+            pass  # cosmetic only
+
+    def toggle_collapsed(self):
+        """The chevron: slide the bar out into the right edge, or back in."""
+        if self._slide_after:
+            self.window.after_cancel(self._slide_after)
+            self._slide_after = None
+        self._collapsed = not self._collapsed
+        self._handle.configure(text=self._chevrons[1 if self._collapsed else 0])
+        if not self._collapsed:
+            self._clip_to_tab(False)  # the whole bar slides back in
+        top = self.window
+        self._slide(top.winfo_x(), self._dock_x(), time.monotonic())
+
+    def _slide(self, start, target, began, seconds=0.2):
+        top = self.window
+        p = min(1.0, (time.monotonic() - began) / seconds)
+        eased = 1 - (1 - p) ** 3  # fast at first, settling at the end
+        top.geometry(f"+{round(start + (target - start) * eased)}+{top.winfo_y()}")
+        if p < 1.0:
+            self._slide_after = top.after(12, lambda: self._slide(start, target, began, seconds))
+        else:
+            self._slide_after = None
+            if self._collapsed:
+                self._clip_to_tab(True)
+
     def _resize(self, width):
         """Resize grip: bigger or smaller previews."""
         self._preview_width = width
@@ -5418,23 +5499,28 @@ class InstancesSidebar:
         self._after = self.window.after(500, self._poll)
 
     def _restyle(self):
-        """Copper frame and dot on the game you're on, a lighter frame under
-        the mouse, and each game's character name."""
+        """Accent frame, badge and "Active" on the game you're on, a lighter
+        frame under the mouse, and each game's character name."""
         front = game_hwnd()
-        for n, (hwnd, frame, dot, label, _) in enumerate(self._tiles, 1):
+        o = self._o
+        for n, (hwnd, frame, badge, label, _) in enumerate(self._tiles, 1):
             on = hwnd == front
             edge = self.ACCENT if on else self.HOVER if hwnd == self._hover else self.EDGE
             frame.configure(highlightbackground=edge, highlightcolor=edge)
-            dot.configure(fg=self.ACCENT if on else self.MUTED)
+            badge.configure(bg=self.ACCENT if on else self.EDGE,
+                            fg=self.ON_ACCENT if on else self.SOFT)
             label.configure(fg=self.TEXT if on else self.SOFT,
+                            font=(self.FONT, -o._px(12), "bold" if on else "normal"),
                             text=character_names.get(hwnd) or f"Game {n}")
+            self._active_notes[hwnd].configure(text="Active" if on else "")
         n = len(self._tiles)
         self._count.configure(text=f"{n} game{'s' if n != 1 else ''}")
 
     def _save_position(self):
         top = self.window
         top.update_idletasks()  # let the last move land first
-        self._position = (top.winfo_rootx() + top.winfo_width(), top.winfo_rooty())
+        screen_w, _ = screen_size()
+        self._position = (screen_w, top.winfo_rooty())  # only its height along the edge matters
         save_layout_value("multibar_position", list(self._position))
 
     def _set_hover(self, hwnd):
@@ -5466,10 +5552,11 @@ class InstancesSidebar:
             room = screen_h - o._px(80) - len(sizes) * o._px(40)
             width = min(width, int(room / sum(h / w for w, h in sizes)))
         canvases = []
+        self._active_notes = {}  # game window -> the "Active" note beside its name
         self._canvases = []  # [(game window, its preview canvas)], for the phone
         for n, (hwnd, (cw, ch)) in enumerate(zip(hwnds, sizes), 1):
             height = max(1, round(width * ch / cw))
-            frame = tk.Frame(self._body, bg=self.TILE, highlightthickness=1,
+            frame = tk.Frame(self._body, bg=self.TILE, highlightthickness=2,
                              highlightbackground=self.EDGE, cursor="hand2")
             frame.pack(pady=(0 if n == 1 else o._px(8), 0))
             canvas = tk.Canvas(frame, width=width, height=height, bg=self.TILE,
@@ -5477,16 +5564,22 @@ class InstancesSidebar:
             canvas.pack()
             canvas.create_text(width // 2, height // 2, text="minimized",
                                fill=self.MUTED, font=(self.FONT, -o._px(12)))
-            caption = tk.Frame(frame, bg=self.TILE, padx=o._px(8), pady=o._px(5),
+            caption = tk.Frame(frame, bg=self.TILE, padx=o._px(8), pady=o._px(6),
                                cursor="hand2")
             caption.pack(fill="x")
-            dot = tk.Label(caption, text="●", bg=self.TILE, fg=self.MUTED,
-                           font=(self.FONT, -o._px(9)), cursor="hand2")
+            # Its number (the order of the previews) in a small badge.
+            dot = tk.Label(caption, text=str(n), bg=self.EDGE, fg=self.SOFT, width=2,
+                           font=(self.FONT, -o._px(10), "bold"), cursor="hand2",
+                           padx=o._px(2), pady=o._px(1), bd=0)
             dot.pack(side="left")
+            note = tk.Label(caption, text="", bg=self.TILE, fg=self.GOLD, cursor="hand2",
+                            font=(self.FONT, -o._px(10)), bd=0)
+            note.pack(side="right")
+            self._active_notes[hwnd] = note
             label = tk.Label(caption, text=f"Game {n}", bg=self.TILE, fg=self.SOFT,
                              font=(self.FONT, -o._px(12)), cursor="hand2", anchor="w")
-            label.pack(side="left", fill="x", expand=True, padx=(o._px(6), 0))
-            for widget in (frame, canvas, caption, dot, label):
+            label.pack(side="left", fill="x", expand=True, padx=(o._px(8), 0))
+            for widget in (frame, canvas, caption, dot, label, note):
                 widget.bind("<Button-1>", lambda _e, h=hwnd: switch_to_game(h))
                 widget.bind("<Enter>", lambda _e, h=hwnd: self._set_hover(h))
                 widget.bind("<Leave>", lambda _e: self._set_hover(None))
@@ -5497,14 +5590,17 @@ class InstancesSidebar:
         top.update_idletasks()
         screen_w, _ = screen_size()
         w, h = top.winfo_reqwidth(), top.winfo_reqheight()
-        if self._position:  # where you dragged it: same top right corner
-            right, y = self._position
-            x = min(max(0, right - w), screen_w - w)
-            y = min(max(0, y), max(0, screen_h - h))
-        else:  # right edge of the screen, in the middle
-            x, y = screen_w - w - 10, max(0, (screen_h - h) // 2)
+        # Docked to the right edge of the screen: at the height you dragged it
+        # to, else in the middle. Tucked away, only the chevron strip shows.
+        if self._position:
+            y = min(max(0, self._position[1]), max(0, screen_h - h))
+        else:
+            y = max(0, (screen_h - h) // 2)
+        x = screen_w - (self._handle.winfo_reqwidth() + 1 if self._collapsed else w)
         top.geometry(f"+{x}+{y}")
         top.update_idletasks()
+        if self._collapsed:
+            self._clip_to_tab(True)
         # Ask Windows to draw each game into its canvas.
         for tile, canvas in zip(self._tiles, canvases):
             thumb = ctypes.c_void_p()
@@ -5523,10 +5619,16 @@ class InstancesSidebar:
 
     def rect(self):
         w = self.window
+        if self._collapsed and not self._slide_after:  # tucked away: only its tab
+            tab, mid = self._o._px(48), w.winfo_height() // 2
+            return (w.winfo_rootx(), w.winfo_rooty() + max(0, mid - tab // 2),
+                    self._handle.winfo_width() + 2, tab)
         return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
 
     def close(self):
         multibar_tiles.set([])
+        if self._slide_after:
+            self.window.after_cancel(self._slide_after)
         self.window.after_cancel(self._after)
         if self._discover_after:
             self.window.after_cancel(self._discover_after)
@@ -5536,22 +5638,42 @@ class InstancesSidebar:
         self._on_close()
 
 
+def round_rect(canvas, x0, y0, x1, y1, radius, **kw):
+    """A rectangle with rounded corners on a Canvas."""
+    r = max(0, min(radius, (x1 - x0) // 2, (y1 - y0) // 2))
+    points = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+              x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+    return canvas.create_polygon(points, smooth=True, **kw)
+
+
+def round_window_corners(window):
+    """Windows 11: give a borderless overlay window the system's rounded
+    corners (older Windows just keeps them square)."""
+    try:
+        hwnd = user32.GetParent(window.winfo_id())
+        preference = ctypes.c_int(2)  # DWMWCP_ROUND
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(  # DWMWA_WINDOW_CORNER_PREFERENCE
+            wt.HWND(hwnd), 33, ctypes.byref(preference), ctypes.sizeof(preference))
+    except Exception:
+        pass  # cosmetic only
+
+
 class GameButton(tk.Canvas):
-    """A button drawn like the game's: two-tone fill (lighter upper half), a
-    light top edge, darker sides and bottom, cream text. Styles: "normal",
-    "ok" (green) and "cancel" (red). configure(text=..., fg=...) works like
-    on a Label, so callers can change its text and text colour."""
+    """A flat button with rounded corners. Styles: "normal" (dark), "ok" (the
+    accent - the window's main action) and "cancel" (red). configure(text=...,
+    fg=...) works like on a Label, so callers can change its text and text
+    colour; an "ok" button told to be red turns into a red Stop button."""
 
     def __init__(self, parent, theme, text, command, style="normal", font=None,
                  padx=12, pady=5):
         import tkinter.font as tkfont
         self._theme, self._style, self._text = theme, style, text
-        self._fg, self._hover, self._command = theme.BUTTON_TEXT, False, command
+        self._fg, self._hover, self._command = None, False, command
         self._font = font
         metrics = tkfont.Font(font=font)
         super().__init__(parent, bg=parent["bg"], highlightthickness=0, bd=0, cursor="hand2",
                          width=metrics.measure(text) + 2 * padx + 2,
-                         height=metrics.metrics("linespace") + 2 * pady + 2)
+                         height=metrics.metrics("linespace") + 2 * pady + 4)
         self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<Enter>", lambda _e: self._set_hover(True))
         self.bind("<Leave>", lambda _e: self._set_hover(False))
@@ -5566,16 +5688,17 @@ class GameButton(tk.Canvas):
         w, h = self.winfo_width(), self.winfo_height()
         if w < 4 or h < 4:
             return
-        upper, lower, top, side, bottom = self._theme.BUTTON_STYLES[self._style]
+        theme = self._theme
+        style = self._style
+        if style == "ok" and self._fg == theme.RED:
+            style = "cancel"  # the main button while it means Stop
+        fill, outline, text = theme.BUTTON_STYLES[style]
         if self._hover:
-            top = side = self._theme.BUTTON_HOVER_EDGE
-        self.create_rectangle(0, 0, w, h // 2, fill=upper, width=0)
-        self.create_rectangle(0, h // 2, w, h, fill=lower, width=0)
-        self.create_line(0, 0, w, 0, fill=top)
-        self.create_line(0, 0, 0, h, fill=side)
-        self.create_line(w - 1, 0, w - 1, h, fill=side)
-        self.create_line(0, h - 1, w, h - 1, fill=bottom)
-        self.create_text(w // 2, h // 2, text=self._text, fill=self._fg, font=self._font)
+            fill, outline = theme.BUTTON_HOVER_STYLES[style]
+        if text is None or (style == "normal" and self._fg):
+            text = self._fg or theme.BUTTON_TEXT
+        round_rect(self, 0, 0, w - 1, h - 1, round(6 * theme.scale), fill=fill, outline=outline)
+        self.create_text(w // 2, h // 2, text=self._text, fill=text, font=self._font)
 
     def configure(self, cnf=None, **kw):
         text, fg = kw.pop("text", None), kw.pop("fg", None)
@@ -5588,6 +5711,61 @@ class GameButton(tk.Canvas):
         return result
 
     config = configure
+
+
+class TileButton(tk.Canvas):
+    """A square-ish button for the main panel: an icon over a short label, on
+    a rounded tile. set(active=True) outlines it in the accent (the feature is
+    on); set(danger=True) in red; set(label=...) changes the label."""
+
+    def __init__(self, parent, theme, label, icon, command):
+        import tkinter.font as tkfont
+        self._theme, self._label, self._icon, self._command = theme, label, icon, command
+        self._active = self._danger = self._hover = False
+        self._font = theme._font(8)
+        size = theme._px(15)
+        self._icon_font = (theme.ICON_FONT, -size) if theme.ICON_FONT and icon else None
+        text = tkfont.Font(font=self._font)
+        self._pad = theme._px(7)
+        self._icon_height = size + theme._px(4) if self._icon_font else 0
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, bd=0, cursor="hand2",
+                         width=text.measure("MultiView") + 2 * self._pad,
+                         height=self._icon_height + text.metrics("linespace") + 2 * self._pad)
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Enter>", lambda _e: self._set_hover(True))
+        self.bind("<Leave>", lambda _e: self._set_hover(False))
+        self.bind("<Button-1>", lambda _e: self._command())
+
+    def _set_hover(self, hover):
+        self._hover = hover
+        self._draw()
+
+    def set(self, label=None, active=None, danger=None):
+        state = (self._label if label is None else label,
+                 self._active if active is None else bool(active),
+                 self._danger if danger is None else bool(danger))
+        if state != (self._label, self._active, self._danger):
+            self._label, self._active, self._danger = state
+            self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 4 or h < 4:
+            return
+        theme = self._theme
+        fill, outline = (theme.BUTTON_HOVER_STYLES if self._hover else theme.BUTTON_STYLES)["normal"][:2]
+        colour = theme.BUTTON_TEXT
+        if self._danger:
+            outline, colour = theme.RED, theme.RED
+        elif self._active:
+            outline, colour = theme.ACCENT, theme.GOLD
+        round_rect(self, 0, 0, w - 1, h - 1, round(8 * theme.scale), fill=fill, outline=outline)
+        if self._icon_font:
+            self.create_text(w // 2, self._pad + self._icon_height // 2, text=self._icon,
+                             fill=colour, font=self._icon_font)
+        self.create_text(w // 2, h - self._pad, text=self._label, fill=colour,
+                         font=self._font, anchor="s")
 
 
 class NameBanner(tk.Canvas):
@@ -6585,34 +6763,41 @@ class Overlay:
 
     # Lineage 2 window style, inspired by the game's "Select Character" and
     # "Chat with Friends" windows (colours measured from screenshots).
-    BG = "#191a18"  # window background
+    BG = "#15171b"  # window background
     HEADER = BG  # title area
-    TITLE_LINE = "#2c2a26"  # faint line under the title
-    BORDER = "#3d3a34"  # 1 px window frame
-    FIELD = "#171717"  # panels, text fields, lists
-    FIELD_BORDER = "#343535"  # panel frame
-    LABEL = "#b4b4b4"  # panel labels ("EXP Acquired")
-    TEXT = "#dbdbd1"  # titles, normal text
-    BUTTON_TEXT = "#e5dbbd"
-    DIM = "#8a877f"
-    GOLD = "#a89775"  # values and names ("32,172,272,557 Exp", "IKAKZ")
-    GREEN = "#9cc46e"
-    RED = "#d9695a"
-    CLOSE = "#a29272"
-    # Two-tone game buttons: (upper fill, lower fill, top edge, side edges, bottom edge)
+    TITLE_LINE = "#23262c"  # faint line under the title
+    BORDER = "#2a2d34"  # 1 px window frame
+    FIELD = "#1c1f25"  # cards, panels, text fields, lists
+    FIELD_BORDER = "#2a2d34"  # panel frame
+    LABEL = "#a7adb8"  # panel labels
+    TEXT = "#eceef2"  # titles, normal text
+    BUTTON_TEXT = "#dfe2e8"
+    DIM = "#8b919c"
+    GOLD = "#e0bd7a"  # values, names and whatever is switched on
+    ACCENT = "#c9a25a"  # the one accent: the main button, the logo mark, "on" outlines
+    ON_ACCENT = "#2a1f08"  # text on the accent
+    GREEN = "#7fd08a"
+    RED = "#e07a6c"
+    CLOSE = "#8b919c"
+    # Flat rounded buttons: (fill, outline, text or None = the caller's colour)
     BUTTON_STYLES = {
-        "normal": ("#362f25", "#221d15", "#927e70", "#534f45", "#47443a"),
-        "ok": ("#34432c", "#243020", "#86a06a", "#4f6142", "#3c4a35"),
-        "cancel": ("#4e2c2a", "#361d1b", "#a07062", "#6a4540", "#4d3633"),
+        "normal": ("#1f232a", "#343842", None),
+        "ok": (ACCENT, ACCENT, ON_ACCENT),
+        "cancel": ("#2a1c1c", "#6b3a36", RED),
     }
-    BUTTON_HOVER_EDGE = "#d2c4a6"
+    BUTTON_HOVER_STYLES = {  # (fill, outline) under the mouse
+        "normal": ("#272c35", "#4a505c"),
+        "ok": ("#d8b36c", "#d8b36c"),
+        "cancel": ("#352222", "#8a4a44"),
+    }
     # Kept for windows that use plain Tk widgets
-    BUTTON = "#2e2820"
-    BUTTON_HOVER = "#3a3229"
-    BUTTON_BORDER = "#6e6352"
-    BUTTON_BORDER_HOVER = "#b8ae95"
-    FONT = "Tahoma"
-    TITLE_FONT = "Tahoma"
+    BUTTON = "#1f232a"
+    BUTTON_HOVER = "#272c35"
+    BUTTON_BORDER = "#343842"
+    BUTTON_BORDER_HOVER = "#4a505c"
+    FONT = "Segoe UI"
+    TITLE_FONT = "Segoe UI"
+    ICON_FONT = None  # Windows' icon font, picked once the window exists (None = no icons)
 
     def __init__(self, on_quit):
         self._on_quit = on_quit
@@ -6632,7 +6817,7 @@ class Overlay:
         root.attributes("-alpha", OVERLAY_ALPHA)
         root.configure(bg=self.BG, highlightthickness=1,
                        highlightbackground=self.BORDER, highlightcolor=self.BORDER)
-        root.geometry(f"+{OVERLAY_POSITION[0]}+{OVERLAY_POSITION[1]}")
+        root.geometry(f"+0+{OVERLAY_POSITION[1]}")
         root.report_callback_exception = self._callback_error
         # The game draws its UI at fixed pixel sizes whatever the Windows
         # display scaling, so do the same: 1 pt = 4/3 px (96 DPI), giving the
@@ -6640,6 +6825,25 @@ class Overlay:
         self._pixels_per_point = 4 / 3
         self.scale = layout_value("main", OVERLAY_SCALE)
         self._minimized = False
+        import tkinter.font as tkfont
+        families = set(tkfont.families(root))
+        self.ICON_FONT = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets")
+                               if f in families), None)
+        self._ticks = 0
+        # The panel is docked to the left edge of the screen. The chevron strip
+        # on its right tucks it away into the edge (it slides out to the left,
+        # leaving just a small chevron tab) and brings it back - the mirror
+        # image of MultiView on the right edge.
+        self._tucked = False
+        self._slide_after = None
+        self._chevrons = ("\uE76B", "\uE76C") if self.ICON_FONT else ("\u2039", "\u203A")
+        self._handle = tk.Label(root, text=self._chevrons[0], bg=self.FIELD, fg=self.BUTTON_TEXT,
+                                cursor="hand2", bd=0)
+        self._style_handle()
+        self._handle.pack(side="right", fill="y")  # first, so it is as tall as the panel
+        self._handle.bind("<Button-1>", lambda _e: self.toggle_tucked())
+        self._handle.bind("<Enter>", lambda _e: self._handle.configure(fg=self.GOLD))
+        self._handle.bind("<Leave>", lambda _e: self._handle.configure(fg=self.BUTTON_TEXT))
 
         self._build_header()
         self._build_rows()
@@ -6669,18 +6873,96 @@ class Overlay:
         return round(pixels * self.scale)
 
     def _build_header(self):
-        size = min(HEADER_PICTURES, key=lambda s: abs(s - self.scale))
-        logo, title = HEADER_PICTURES[size]
-        self._logo_image = tk.PhotoImage(master=self.root, data=logo)
-        self._title_image = tk.PhotoImage(master=self.root, data=title)
         self._header(self.root, "L2 Helper", self.quit, logo=True)
+
+    # --- docked to the left edge, with a chevron to tuck it away ---
+
+    def _style_handle(self):
+        font = (self.ICON_FONT, -self._px(11)) if self.ICON_FONT else (self.FONT, -self._px(16))
+        self._handle.configure(font=font, padx=self._px(5))
+
+    def _dock_x(self):
+        """Flush with the left edge of the screen; tucked away, only the
+        chevron strip is left on screen."""
+        if self._tucked:
+            root = self.root
+            return -(max(root.winfo_width(), root.winfo_reqwidth()) - self._handle.winfo_width() - 1)
+        return 0
+
+    def _dock_y(self):
+        _, screen_h = screen_size()
+        y = layout_value("main_y", OVERLAY_POSITION[1])
+        return int(min(max(0, y), max(0, screen_h - self.root.winfo_height())))
+
+    def _save_dock_y(self):
+        save_layout_value("main_y", self.root.winfo_y())
+
+    def _tab_rect(self):
+        """Tucked away: where the chevron tab is on screen (x, y, w, h)."""
+        root, tab = self.root, self._px(48)
+        mid = root.winfo_height() // 2
+        return (0, root.winfo_rooty() + max(0, mid - tab // 2),
+                self._handle.winfo_width() + 2, tab)
+
+    def _clip_to_tab(self, clip):
+        """Tucked away, show only a small tab round the chevron instead of a
+        strip as tall as the whole panel (clip=False: the whole window again)."""
+        try:
+            region = 0
+            if clip:
+                root, tab = self.root, self._px(48)
+                w, mid = root.winfo_width(), root.winfo_height() // 2
+                region = ctypes.windll.gdi32.CreateRectRgn(
+                    w - self._handle.winfo_width() - 2, max(0, mid - tab // 2), w, mid + tab // 2)
+            user32.SetWindowRgn(wt.HWND(self._hwnd), wt.HANDLE(region), True)
+            if not clip:
+                round_window_corners(self.root)
+        except Exception:
+            pass  # cosmetic only
+
+    def _redock(self):
+        """After the panel changed size (resized, folded): back against the edge."""
+        root = self.root
+        root.update_idletasks()
+        if self._slide_after:
+            return  # it is sliding; that ends in the right place
+        root.geometry(f"+{self._dock_x()}+{root.winfo_y()}")
+        if self._tucked:
+            root.update_idletasks()
+            self._clip_to_tab(True)
+
+    def toggle_tucked(self):
+        """The chevron: slide the panel out into the left edge, or back in."""
+        root = self.root
+        if self._slide_after:
+            root.after_cancel(self._slide_after)
+            self._slide_after = None
+        self._tucked = not self._tucked
+        self._handle.configure(text=self._chevrons[1 if self._tucked else 0])
+        if not self._tucked:
+            self._clip_to_tab(False)  # the whole panel slides back in
+        self._slide(root.winfo_x(), self._dock_x(), time.monotonic())
+
+    def _slide(self, start, target, began, seconds=0.2):
+        root = self.root
+        p = min(1.0, (time.monotonic() - began) / seconds)
+        eased = 1 - (1 - p) ** 3  # fast at first, settling at the end
+        root.geometry(f"+{round(start + (target - start) * eased)}+{root.winfo_y()}")
+        if p < 1.0:
+            self._slide_after = root.after(12, lambda: self._slide(start, target, began, seconds))
+        else:
+            self._slide_after = None
+            if self._tucked:
+                self._clip_to_tab(True)
 
     def _rescale(self, scale):
         """Resize grip: rebuild the main window's contents at a new size."""
         self.scale = scale
         for child in self.root.winfo_children():
-            if child is not self._grip.widget and not isinstance(child, tk.Toplevel):
+            if child is not self._grip.widget and child is not self._handle \
+                    and not isinstance(child, tk.Toplevel):
                 child.destroy()
+        self._style_handle()
         self._build_header()
         self._build_rows()
         self._build_buttons()
@@ -6689,16 +6971,19 @@ class Overlay:
             self._minimized = False
             self.root.update_idletasks()  # lay it out at the new size, then fold again
             self.toggle_minimized()
+        self.root.after_idle(self._redock)
 
     def toggle_minimized(self):
         """Minimize button: show only the title bar, or everything again.
         (The overlay has no taskbar button, so it folds up instead.)"""
         own = [c for c in self.root.winfo_children()
-               if c is not self._grip.widget and not isinstance(c, tk.Toplevel)]
+               if c is not self._grip.widget and c is not self._handle
+               and not isinstance(c, tk.Toplevel)]
         header, body = own[0], own[2:]  # the title bar; everything under it and its line
         if not self._minimized:
             # The title bar gets its width from what's under it: keep that width.
-            header.configure(width=header.winfo_width())
+            header.configure(width=header.winfo_width(), height=header.winfo_height())
+            header.pack_propagate(False)
             self._folded = [(widget, widget.pack_info()) for widget in body
                             if widget.winfo_manager() == "pack"]
             for widget, _ in self._folded:
@@ -6709,18 +6994,20 @@ class Overlay:
             for widget, info in self._folded:
                 info.pop("in", None)
                 widget.pack(**info)
-            header.configure(width=1)  # fit what's under it again
+            header.pack_propagate(True)  # fit what's under it again
             self._grip.restyle(self)
             self._minimized = False
         self._minimize_label.configure(text="□" if self._minimized else "—")
+        self.root.after_idle(self._redock)
 
     def _header(self, window, text, on_close, logo=False):
-        """Title bar like the game's windows: title centred in a slightly
-        lighter bar, thin close X on the right, a brown line underneath.
-        logo=True: the L2H logo on the left and the copper title picture.
-        Dragging the title bar moves the window."""
+        """Title bar: the title centred, a thin close X on the right, a faint
+        line underneath. logo=True (the main panel): the L2 mark on the left
+        with the title and a line under it saying which character and how many
+        games. Dragging the title bar moves the window."""
         header = tk.Frame(window, bg=self.HEADER)
         header.pack(fill="x")
+        window.after(60, lambda: round_window_corners(window))
         close = self._close_label(header, on_close)
         close.pack(side="right")
         if logo:
@@ -6729,21 +7016,24 @@ class Overlay:
             minimize.configure(text="□" if self._minimized else "—", padx=self._px(4))
             minimize.pack(side="right")
             self._minimize_label = minimize
-            # Title centred in the bar; the logo centred in the space left of it.
-            header.configure(height=max(self._logo_image.height(),
-                                        self._title_image.height()) + 2 * self._px(4))
-            header.pack_propagate(False)
-            spacer = tk.Label(header, image=self._logo_image, bg=self.HEADER, bd=0)
-            title = tk.Label(header, image=self._title_image, bg=self.HEADER, bd=0)
-            title.place(relx=0.5, rely=0.5, anchor="center")
-
-            def place_logo(_event=None):
-                left_space = (header.winfo_width() - self._title_image.width()) / 2
-                spacer.place(x=round(left_space / 2), rely=0.5, anchor="center")
-
-            header.bind("<Configure>", place_logo, add="+")
-            place_logo()
-            self._make_draggable(window, header, title, spacer)
+            side = self._px(26)
+            mark = tk.Canvas(header, width=side, height=side, bg=self.HEADER,
+                             highlightthickness=0, bd=0)
+            round_rect(mark, 0, 0, side - 1, side - 1, self._px(7), fill=self.ACCENT,
+                       outline=self.ACCENT)
+            mark.create_text(side // 2, side // 2, text="L2", fill=self.ON_ACCENT,
+                             font=self._font(9, bold=True))
+            mark.pack(side="left", padx=(self._px(12), self._px(9)), pady=self._px(9))
+            titles = tk.Frame(header, bg=self.HEADER)
+            titles.pack(side="left", fill="x", expand=True)
+            title = tk.Label(titles, text=text, bg=self.HEADER, fg=self.TEXT, anchor="w",
+                             font=self._font(10, bold=True), pady=0, bd=0)
+            title.pack(fill="x")
+            self._subtitle = tk.Label(titles, text="", bg=self.HEADER, fg=self.DIM, anchor="w",
+                                      font=self._font(8), pady=0, bd=0)
+            self._subtitle.pack(fill="x")
+            self._make_draggable(window, header, mark, titles, title, self._subtitle,
+                                 vertical=True, on_release=self._save_dock_y)
             tk.Frame(window, bg=self.TITLE_LINE, height=1).pack(fill="x")
             return header
         # An equal-width spacer on the left keeps the title exactly centred.
@@ -6751,7 +7041,7 @@ class Overlay:
                           font=self._font(11), padx=self._px(10))
         spacer.pack(side="left")
         title = tk.Label(header, text=text, bg=self.HEADER, fg=self.TEXT,
-                         font=(self.TITLE_FONT, self._font(12)[1]), pady=self._px(8))
+                         font=self._font(11, bold=True), pady=self._px(9))
         title.pack(side="left", fill="x", expand=True)
         self._make_draggable(window, header, title, spacer)
         tk.Frame(window, bg=self.TITLE_LINE, height=1).pack(fill="x")
@@ -6765,55 +7055,66 @@ class Overlay:
         close.bind("<Leave>", lambda _e: close.configure(fg=self.CLOSE))
         return close
 
-    def _make_draggable(self, window, *handles):
-        """Dragging any of `handles` moves `window`."""
+    def _make_draggable(self, window, *handles, vertical=False, on_release=None):
+        """Dragging any of `handles` moves `window` (vertical=True: only up
+        and down, for a window docked to a screen edge)."""
         offset = [0, 0]
 
         def start(event):
             offset[:] = [event.x_root - window.winfo_x(), event.y_root - window.winfo_y()]
 
         def move(event):
-            window.geometry(f"+{event.x_root - offset[0]}+{event.y_root - offset[1]}")
+            x = window.winfo_x() if vertical else event.x_root - offset[0]
+            window.geometry(f"+{x}+{event.y_root - offset[1]}")
 
         for handle in handles:
             handle.bind("<ButtonPress-1>", start)
             handle.bind("<B1-Motion>", move)
+            if on_release:
+                handle.bind("<ButtonRelease-1>", lambda _e: on_release())
 
     def _build_rows(self):
-        outer = tk.Frame(self.root, bg=self.BG, padx=self._px(8), pady=self._px(6))
+        outer = tk.Frame(self.root, bg=self.BG, padx=self._px(12), pady=self._px(10))
         outer.pack(fill="x")
-        # The current target, in a name banner like the game's chat window.
-        # Lined up with the labels in the panel below (its 1 px frame + padding).
-        tk.Label(outer, text="Target", bg=self.BG, fg=self.LABEL, font=self._font(9),
-                 anchor="w").pack(fill="x", padx=(self._px(12) + 1, 0),
-                                          pady=(0, self._px(2)))
-        self._banner = NameBanner(outer, self, self._px(26), self._font(10))
-        self._banner.pack(fill="x", pady=(0, self._px(6)))
-        # Status rows in a dark panel, like "Play Report".
-        body = tk.Frame(outer, bg=self.FIELD, padx=self._px(12), pady=self._px(8),
-                        highlightthickness=1, highlightbackground=self.FIELD_BORDER)
-        body.pack(fill="x")
-        body.columnconfigure(1, weight=1)
+        # Status cards: a small caption over the value. Each card has a fixed
+        # height and doesn't grow with its text, so a long target name can never
+        # resize the window - it just clips.
+        cards = tk.Frame(outer, bg=self.BG)
+        cards.pack(fill="x")
+        gap = self._px(6)
         self._values = {}
-        # Admin / License are hidden (the license expiry check still runs; _set
-        # just skips rows that aren't shown).
-        rows = ("Clicker", "Clicks")  # Screenshot counter hidden
-        if not SHOW_START:  # the clicker can't be started, so its rows are hidden too
-            rows = rows[2:]
-        for row, name in enumerate(rows):
-            tk.Label(body, text=name, bg=self.FIELD, fg=self.LABEL, font=self._font(9)).grid(
-                row=row, column=0, sticky="w", pady=self._px(1))
-            value = tk.Label(body, text="—", bg=self.FIELD, fg=self.GOLD, width=18,
-                             anchor="e", font=self._font(9))
-            value.grid(row=row, column=1, sticky="e", pady=self._px(1))
+
+        def card(name, row, column, span=1):
+            frame = tk.Frame(cards, bg=self.FIELD, height=self._px(46))
+            frame.grid(row=row, column=column, columnspan=span, sticky="we",
+                       padx=(0 if column == 0 else gap, 0), pady=(0 if row == 0 else gap, 0))
+            frame.pack_propagate(False)
+            tk.Label(frame, text=name, bg=self.FIELD, fg=self.DIM, font=self._font(8),
+                     anchor="w", bd=0, pady=0).pack(fill="x", padx=self._px(10),
+                                                    pady=(self._px(6), 0))
+            value = tk.Label(frame, text="—", bg=self.FIELD, fg=self.GOLD, anchor="w",
+                             font=self._font(10, bold=True), bd=0, pady=0)
+            value.pack(fill="x", padx=self._px(10))
             self._values[name] = value
+
+        # Admin / License / Screenshot aren't shown (the license expiry check
+        # still runs; _set just skips what isn't there). The clicker's cards
+        # are only there while it can be started.
+        row = 0
+        if SHOW_START:
+            card("Clicker", 0, 0)
+            card("Clicks", 0, 1)
+            row = 1
+        card("Target", row, 0, span=2)
+        cards.columnconfigure(0, weight=1, uniform="card")
+        cards.columnconfigure(1, weight=1, uniform="card")
         # A live status line: what the walker (Auto Walk / Patrol / Paths /
         # Zone) is doing right now - walking, diverting, attacking, Esc off a
         # corpse, waiting for a fight. Blank when nothing is walking. It lives in
         # a FIXED-HEIGHT frame (pack_propagate off) so a longer or shorter
         # message can never resize the helper window - overflow just clips.
-        status_box = tk.Frame(outer, bg=self.BG, height=self._px(44))
-        status_box.pack(fill="x", padx=(self._px(12) + 1, 0), pady=(self._px(4), 0))
+        status_box = tk.Frame(outer, bg=self.BG, height=self._px(30))
+        status_box.pack(fill="x", padx=(self._px(2), 0), pady=(self._px(6), 0))
         status_box.pack_propagate(False)
         self._status_label = tk.Label(status_box, text="", bg=self.BG, fg=self.DIM,
                                       font=self._font(8), anchor="nw", justify="left",
@@ -6821,63 +7122,48 @@ class Overlay:
         self._status_label.pack(fill="both", expand=True)
 
     def _build_buttons(self):
-        gap = self._px(4)
-        row = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
-        row.pack(fill="x", pady=(0, gap))
-        self._toggle_button = self._button(row, "", clicker_state.toggle, primary=True)
-        if SHOW_START:
-            self._toggle_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        # Spam sits where Start was, green like it. One button now: it opens the
-        # Spam window (keys, speed and Start/Stop together - Spam + SpamEdit merged).
-        self._spam_button = self._button(row, "Spam", self.open_spam_editor, primary=True)
-        self._spam_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(row, "Quit", self.quit, dim=True).pack(side="left")
+        """The features as a grid of icon tiles (a tile is outlined in the
+        accent while its feature is on), and under it the clicker's Start/Pause
+        while that is shown. Quit is the X in the title bar."""
+        gap = self._px(6)
+        grid = tk.Frame(self.root, bg=self.BG, padx=self._px(12))
+        grid.pack(fill="x", pady=(0, self._px(12)))
+        columns = 4
+        shown = []
 
-        invites = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
-        invites.pack(fill="x", pady=(0, gap))
-        # One CP button: it opens the CP window, which has Invite CP inside it.
-        self._button(invites, "CP", self.open_cp_editor).pack(
-            side="left", fill="x", expand=True)
+        def tile(label, icon, command, show=True):
+            button = TileButton(grid, self, label, icon, command)
+            if show:
+                shown.append(button)
+            return button
 
-        extras = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
-        extras.pack(fill="x", pady=(0, self._px(6)))
-        # SpamEdit merged into the Spam button above.
-        self._walk_button = self._button(extras, "2 spots", autowalk)
-        if SHOW_TWO_SPOTS:
-            self._walk_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._instances_button = self._button(extras, "MultiView", self.toggle_instances)
-        self._instances_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._phone_button = self._button(extras, "Phone", self.open_phone_window)
-        self._phone_button.pack(side="left", fill="x", expand=True)
-
-        fight = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
-        fight.pack(fill="x", pady=(0, self._px(8)))
-        extras.pack_configure(pady=(0, gap))
-        # Retaliate / A. Ress / A. Party / P. Ress live in the Actions popup now.
-        self._actions_button = self._button(fight, "Actions", self.open_actions)
-        self._actions_button.pack(side="left", fill="x", expand=True)
-        walk = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
-        walk.pack(fill="x", pady=(0, self._px(8)))
-        fight.pack_configure(pady=(0, gap))
-        self._geowalk_button = self._button(walk, "Auto Walk", auto_walk)
-        self._geowalk_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._patrol_button = self._button(walk, "Patrol", patrol)
-        self._patrol_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(walk, "Routes", self.open_routes).pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(walk, "Zone", self.open_zone).pack(side="left", fill="x", expand=True)
-        mirroring = tk.Frame(self.root, bg=self.BG, padx=self._px(8))
-        mirroring.pack(fill="x", pady=(0, self._px(8)))
-        walk.pack_configure(pady=(0, gap))
-        # Mirror + MirrorEdit are one Dualplay button now (Start/Stop is inside).
-        self._mirror_button = self._button(mirroring, "Dualplay", self.open_mirror_editor)
-        self._mirror_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
-        self._button(mirroring, "Radar", self.open_watch).pack(side="left", fill="x", expand=True)
-        self._roam_button = self._button(extras, "Auto-roam", auto_roam)
-        if SHOW_AUTO_ROAM:
-            self._roam_button.pack(side="left", fill="x", expand=True, padx=(gap, 0))
+        # Icons: glyphs of Windows' own icon font (Segoe Fluent Icons / MDL2).
+        self._actions_button = tile("Actions", "\uE945", self.open_actions)
+        self._spam_button = tile("Spam", "\uE765", self.open_spam_editor)
+        self._mirror_button = tile("Dualplay", "\uE8C8", self.open_mirror_editor)
+        tile("CP", "\uE716", self.open_cp_editor)
+        self._instances_button = tile("MultiView", "\uE8A9", self.toggle_instances)
+        self._radar_button = tile("Radar", "\uE81D", self.open_watch)
+        tile("Routes", "\uE816", self.open_routes)
+        self._phone_button = tile("Phone", "\uE8EA", self.open_phone_window)
+        self._geowalk_button = tile("Auto Walk", "\uE805", auto_walk)
+        self._patrol_button = tile("Patrol", "\uE8EE", patrol)
+        tile("Zone", "\uE707", self.open_zone)
+        self._walk_button = tile("2 spots", "\uE8AB", autowalk, show=SHOW_TWO_SPOTS)
+        self._roam_button = tile("Auto-roam", "\uE909", auto_roam, show=SHOW_AUTO_ROAM)
         if SHOW_SCAN_SHOPS:
-            self._button(extras, "Scan shops", self.open_scan_window).pack(
-                side="left", fill="x", expand=True, padx=(gap, 0))
+            tile("Scan shops", "\uE7BF", self.open_scan_window)
+        for i, button in enumerate(shown):
+            row, column = divmod(i, columns)
+            button.grid(row=row, column=column, sticky="nsew",
+                        padx=(0 if column == 0 else gap, 0), pady=(0 if row == 0 else gap, 0))
+        for column in range(columns):
+            grid.columnconfigure(column, weight=1, uniform="tile")
+
+        self._toggle_button = self._button(self.root, "", clicker_state.toggle, primary=True)
+        if SHOW_START:
+            grid.pack_configure(pady=(0, gap))
+            self._toggle_button.pack(fill="x", padx=self._px(12), pady=(0, self._px(12)))
 
     def _button(self, parent, text, command, primary=False, dim=False):
         """A two-tone game button (see GameButton). primary = green like the
@@ -6924,7 +7210,7 @@ class Overlay:
         self.root.after(40, self._watch_focus)
 
     def _place(self):
-        self.root.geometry(f"+{OVERLAY_POSITION[0]}+{OVERLAY_POSITION[1]}")
+        self.root.geometry(f"+{self._dock_x()}+{self._dock_y()}")
 
     def open_cp_editor(self):
         """EDIT CP button: open the names editor, or bring it to the front."""
@@ -7040,9 +7326,17 @@ class Overlay:
             if request == "open multibar" and not self._instances:
                 self.toggle_instances()
         active, clicks = clicker_state.snapshot()
-        self._set("Clicker", "◆  running" if active else "◆  paused",
+        self._set("Clicker", "●  Running" if active else "●  Paused",
                   self.GREEN if active else self.RED)
-        self._set("Clicks", str(clicks))
+        self._set("Clicks", f"{clicks:,}", self.TEXT)
+        # Under the title: the character of the game you're on and how many
+        # games are open (looked up once a second, not every refresh).
+        self._ticks += 1
+        if self._ticks % 5 == 1:
+            games = len(game_windows())
+            name = character_names.get(game_window.get())
+            count = f"{games} game{'s' if games != 1 else ''}" if games else "no game open"
+            self._subtitle.configure(text=f"{name} · {count}" if name and games else count)
 
         # A watched player nearby takes over the banner as a red warning.
         watched = nearby_watched.get()
@@ -7059,8 +7353,8 @@ class Overlay:
                 self._set("Target", f"ID {mem['id']}", self.GOLD)
             else:
                 self._set("Target", "none", self.DIM)
-        else:
-            self._set("Target", "memory off", self.RED)
+        else:  # no game in front (or its memory can't be read): just no target
+            self._set("Target", "none", self.DIM)
 
         shot = last_screenshot_time.get()
         if shot is None:
@@ -7083,31 +7377,24 @@ class Overlay:
             self._set("License", "last day" if days_left == 0 else
                       f"{days_left} day{'s' if days_left != 1 else ''} left",
                       self.RED if days_left <= 3 else self.TEXT)
-        for button, on, label in ((self._walk_button, autowalk_on, "2 spots"),
-                                  (self._roam_button, roam_on, "Auto-roam")):
-            if on.is_set():
-                button.configure(text=f"■  Stop {label.lower()}", fg=self.RED)
-            else:
-                button.configure(text=label, fg=self.TEXT)
-        # Spam and Dualplay open a window (Start/Stop is inside), so show on-state
-        # with a dot rather than a "Stop" label that wouldn't stop anything.
-        self._spam_button.configure(text="Spam  ●" if spam_on.is_set() else "Spam")
-        self._mirror_button.configure(text="Dualplay  ●" if mirror_on.is_set() else "Dualplay",
-                                      fg=self.RED if mirror_on.is_set() else self.TEXT)
-        # Actions button: how many of its four toggles are on.
+        # A tile is outlined in the accent while its feature is on.
+        self._walk_button.set(active=autowalk_on.is_set())
+        self._roam_button.set(active=roam_on.is_set())
+        self._spam_button.set(active=spam_on.is_set())
+        self._mirror_button.set(active=mirror_on.is_set())
+        # Actions tile: how many of its four toggles are on.
         n_actions = sum(ev.is_set() for ev in (retaliate_on, ress_on, party_on, party_ress_on))
-        self._actions_button.configure(text=f"Actions ({n_actions})" if n_actions else "Actions",
-                                       fg=self.RED if n_actions else self.TEXT)
+        self._actions_button.set(label=f"Actions · {n_actions}" if n_actions else "Actions",
+                                 active=bool(n_actions))
+        # Radar tile: on while its window is open, red while a watched player is near.
+        self._radar_button.set(active=bool(getattr(self, "_watch_window", None)),
+                               danger=bool(watched))
+        self._phone_button.set(active=bool(self._phone_window))
         # AUTO WALK and PATROL share one walker: show which one is on.
-        for button, mode, label in ((self._geowalk_button, "explore", "Auto Walk"),
-                                    (self._patrol_button, "patrol", "Patrol")):
-            if geowalk_on.is_set() and geowalk_mode.get() == mode:
-                button.configure(text=f"■  Stop {label.lower()}", fg=self.RED)
-            else:
-                button.configure(text=label, fg=self.TEXT)
-        self._instances_button.configure(fg=self.GOLD if self._instances else self.TEXT)
-        self._toggle_button.configure(
-            text="❚❚  Pause" if active else "▶  Start")
+        for button, mode in ((self._geowalk_button, "explore"), (self._patrol_button, "patrol")):
+            button.set(active=geowalk_on.is_set() and geowalk_mode.get() == mode)
+        self._instances_button.set(active=bool(self._instances))
+        self._toggle_button.configure(text="Pause" if active else "Start")
         if watched:  # a watched player nearby: list them all here (wraps to lines)
             self._status_label.configure(
                 text="⚠ " + ", ".join(f"{n} {d:.0f}u" for n, d in watched), fg=self.RED)
@@ -7117,8 +7404,8 @@ class Overlay:
             self._status_label.configure(text="")
 
         root = self.root
-        rects = [(root.winfo_rootx(), root.winfo_rooty(),
-                  root.winfo_width(), root.winfo_height())]
+        rects = [self._tab_rect() if self._tucked and not self._slide_after else
+                 (root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height())]
         for window in (self._names_editor, self._scan_window, self._instances,
                        self._spam_editor, self._mirror_editor, self._phone_window,
                        getattr(self, "_routes_window", None), getattr(self, "_actions_window", None),
@@ -7129,9 +7416,8 @@ class Overlay:
         root.after(OVERLAY_REFRESH_MS, self._refresh)
 
     def _set(self, name, text, color=None):
-        if name == "Target":  # shown in the name banner
-            self._banner.set(text if text != "none" else "No target", color or self.GOLD)
-            return
+        if name == "Target" and text == "none":
+            text = "No target"
         if name in self._values:  # hidden rows aren't there
             self._values[name].configure(text=text, fg=color or self.GOLD)
 

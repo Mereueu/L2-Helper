@@ -4,11 +4,13 @@ A Windows overlay helper for Lineage II (PC version).
 
 ## Features
 
-- **Overlay** in the game's own style (L2H logo, resizable, can be minimized to its title bar).
+- **Overlay**: a flat dark panel of icon tiles (a tile is outlined in gold while its feature is
+  on), docked to the left edge of the screen. The chevron on its side slides it away into the
+  edge, leaving a small tab, and back. Resizable, and it folds to its title bar.
 - **Character names** are read straight from each client's memory (read-only), so every game
   shows its character's name without switching to it - on the MultiView tiles, in the Spam and
   Dualplay lists, in the Radar and on the phone.
-- **Target**: the selected target's object id, read from game memory (read-only).
+- **Target**: the selected target's name (player or NPC), read from game memory (read-only).
 - **Spam**: presses chosen keys at a set speed - also in games that are in the background or
   minimized, and with its own keys per character. The **Spam** button opens the window, which
   has a Start/Stop toggle at the top and the per-character keys below it.
@@ -33,10 +35,13 @@ A Windows overlay helper for Lineage II (PC version).
     (found by its icon - Blessed Resurrection, built in), switch to the dead character, press OK
     on the offer, press Z (Auto Hunt), Spam on again. The healer is Thyme unless
     `party_ress.json` next to the program says `{"healer": "Name"}`.
-- **MultiView**: live previews of every game window; click one to switch. Each tile is labelled
-  with its character's name (from memory).
-- **Radar**: warns when a watched player is near. The players are tracked by object id, so names
-  come from memory and the target is read from the watched game window - no typing.
+- **MultiView**: live previews of every game window, docked to the right edge of the screen;
+  click one to switch. Each tile is labelled with its character's name (from memory). Its
+  chevron slides it away into the edge and back, like the main panel.
+- **Radar**: warns when a watched player is near. Add a player by targeting them or by typing
+  their name while they're in sight (the name is matched from memory). While it's open it also
+  lists the nearby players and monsters by name, with distances, from a periodic read-only
+  memory scan.
 - **Phone**: control the helper and watch the games from a phone (same Wi-Fi, or anywhere via a
   Cloudflare quick tunnel), with a PIN. Tap = click, hold = right button / camera turn. The
   phone page can also edit the Spam settings and the CP names, and shows every game live
