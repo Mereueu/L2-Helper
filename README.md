@@ -45,7 +45,9 @@ A Windows overlay helper for Lineage II (PC version).
 - **Phone**: control the helper and watch the games from a phone (same Wi-Fi, or anywhere via a
   Cloudflare quick tunnel), with a PIN. Tap = click, hold = right button / camera turn. The
   phone page can also edit the Spam settings and the CP names, and shows every game live
-  (MultiView).
+  (MultiView). The ⌨ button on the game screen opens an on-screen keyboard (F1-F12, numbers,
+  letters, Esc / Tab / Enter / arrows, one-shot Shift / Ctrl / Alt) whose keys are pressed in
+  the game being streamed, plus a chat line that is typed into the game's chat.
 - **Auto Walk**: reads `/loc`, loads the geodata of that area and explores it on planned paths
   round trees, rocks and walls (W + right-button steering, no left clicks). While the game's
   Auto Hunt fights (a target is selected) it holds still; afterwards it reads `/loc` and walks on.
@@ -59,6 +61,14 @@ A Windows overlay helper for Lineage II (PC version).
   after the game's "Near ..." name); Patrol walks between them round and round, with routes of
   waypoints over several geodata regions for far spots, pausing for Auto Hunt fights. The Routes
   window holds both the saved Spots and the generated Paths.
+- **AI**: a learning agent that watches you play, then plays by itself and improves from its own
+  results. The **AI** tile opens its steps in order: Calibrate bars (mark HP / MP / CP / EXP /
+  target HP once), Record me, Train, Play, Improve, and Auto (Play + Improve, repeated), with Stop
+  and the agent's latest line underneath. The tile stays lit while a step is running. In the
+  game, Scroll Lock stops Record / Play and Pause pauses them. The agent is a separate program,
+  `L2AgentApp` (PyTorch, ~4 GB, not packed into this .exe - like L2 Trainer): put its folder next
+  to `L2 Helper.exe`, or its path in `ai_agent.json` (`{"path": "...\\L2AgentApp.exe"}`). It works
+  from the screen and the keyboard/mouse only, on the game that was last in front.
 - **License**: one PC per key, expiry inside the key.
 - Works at any game resolution and Windows display scaling.
 

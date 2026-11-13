@@ -38,6 +38,7 @@ import os
 import random
 import re
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -4224,6 +4225,168 @@ class ActionsWindow:
         self._on_close()
 
 
+# ---- AI: the learning agent (L2AgentApp, a separate program) ----
+# It watches the screen and your keys and mouse while you play ("Record me"), trains a model to
+# play like you, plays by itself, and learns from its own results (XP gained, damage, deaths).
+# It is a big program of its own (PyTorch, ~4 GB), so - like L2 Trainer - it is not packed into
+# this .exe: the AI window only starts and stops its commands and shows what it says.
+AI_CONFIG_PATH = os.path.join(SCRIPT_DIR, "ai_agent.json")  # optional: {"path": "...\\L2AgentApp.exe"}
+AI_PLACES = (os.path.join(SCRIPT_DIR, "L2AgentApp", "L2AgentApp.exe"),
+             r"C:\new\L2AgentApp\L2AgentApp.exe")
+ai_lock = threading.Lock()
+ai_process = LatestValue()  # the agent command that is running (a subprocess.Popen), if any
+ai_task = LatestValue()     # its name, e.g. "Play"
+ai_line = LatestValue()     # the last line it printed
+
+
+def ai_exe():
+    """Where L2AgentApp.exe is: the path in ai_agent.json, else next to this program."""
+    places = AI_PLACES
+    try:
+        with open(AI_CONFIG_PATH, encoding="utf-8") as f:
+            places = (json.load(f)["path"],) + AI_PLACES
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    for place in places:
+        if os.path.isfile(place):
+            return place
+    return None
+
+
+def ai_running():
+    process = ai_process.get()
+    return bool(process and process.poll() is None)
+
+
+def ai_start(name, args):
+    """Start one agent command (one at a time) on the game that was last in front."""
+    exe = ai_exe()
+    if not exe:
+        ai_line.set("L2AgentApp.exe not found: put the L2AgentApp folder next to L2 Helper, "
+                    "or its path in ai_agent.json.")
+        return False
+    with ai_lock:
+        if ai_running():
+            ai_line.set(f"{ai_task.get()} is still running - stop it first.")
+            return False
+        # The game that was last in front; if that wasn't a game, the agent finds one by title.
+        game = game_hwnd()
+        window = ["--hwnd", str(game)] if game in game_windows() else []
+        try:
+            process = subprocess.Popen(
+                [exe] + window + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError as error:
+            ai_line.set(f"Couldn't start the agent: {error}")
+            return False
+        ai_process.set(process)
+        ai_task.set(name)
+        ai_line.set("starting…")
+
+    def read_output():
+        for line in process.stdout:
+            if line.strip():
+                ai_line.set(line.strip())
+
+    threading.Thread(target=read_output, name="ai-output", daemon=True).start()
+    return True
+
+
+def ai_stop():
+    """Stop the running agent command: ask it nicely (it releases its keys and saves), and
+    end it if it hasn't gone after 3 seconds (training has nothing to save mid-way)."""
+    process = ai_process.get()
+    if not (process and process.poll() is None):
+        return
+    try:  # the agent looks for this file in its data folder, beside its program folder
+        open(os.path.join(os.path.dirname(os.path.dirname(process.args[0])), "stop.flag"),
+             "w").close()
+    except OSError:
+        pass
+
+    def finish():
+        try:
+            process.wait(3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+    threading.Thread(target=finish, name="ai-stop", daemon=True).start()
+
+
+class AIWindow:
+    """AI window: the learning agent's steps, in order - Calibrate bars (mark HP / MP / CP /
+    EXP / target once), Record me (it watches you play), Train, Play (it plays, only while the
+    game is in front), Improve (it learns from its own play), Auto (Play + Improve, repeated) -
+    with Stop and the agent's latest line underneath. In the game: Scroll Lock stops Record /
+    Play, Pause pauses them."""
+
+    STEPS = (("1. Calibrate bars", "Calibrate", ("calibrate",)),
+             ("Check bars", "Check bars", ("stats",)),
+             ("2. Record me", "Record", ("record",)),
+             ("3. Train", "Train", ("train",)),
+             ("4. Play", "Play", ("play",)),
+             ("5. Improve", "Improve", ("improve",)),
+             ("Auto: play + improve", "Auto", ("auto",)))
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("AI")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        th = self._o = ScaledTheme(overlay, layout_value("ai", OVERLAY_SCALE))
+        th._header(top, "AI", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=th._px(12), pady=th._px(8))
+        body.pack(fill="x")
+        self._buttons = []  # (button, label, task name)
+        for label, name, args in self.STEPS:
+            b = th._button(body, label, lambda name=name, args=args: ai_start(name, args))
+            b.pack(fill="x", pady=(0, th._px(4)))
+            self._buttons.append((b, label, name))
+        th._button(body, "■  Stop", ai_stop, dim=True).pack(fill="x", pady=(th._px(4), 0))
+        self._status = tk.Label(body, text="", bg=o.BG, fg=o.DIM, font=th._font(8), anchor="nw",
+                                justify="left", wraplength=th._px(230), height=4)
+        self._status.pack(fill="x", pady=(th._px(8), 0))
+        buttons = tk.Frame(top, bg=o.BG, padx=th._px(12))
+        buttons.pack(fill="x", pady=(th._px(2), th._px(10)))
+        th._button(buttons, "Done", self.close).pack(fill="x")
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        self._refresh()
+
+    def _refresh(self):
+        if not self.window.winfo_exists():
+            return
+        th = self._o
+        running, task = ai_running(), ai_task.get()
+        for b, label, name in self._buttons:
+            on = running and name == task
+            b.configure(text=f"●  {label}" if on else label, fg=th.GOLD if on else th.TEXT)
+        line = ai_line.get() or "Work through the steps from the top."
+        self._status.configure(text=f"{task}: {line}" if running else line)
+        self.window.after(300, self._refresh)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        """Closing the window leaves a running command running (the AI tile stays lit)."""
+        if self.window.winfo_exists():
+            self.window.destroy()
+        self._on_close()
+
+
 class RoutesWindow:
     """ROUTES window: Spots (the patrol waypoints) and Paths (recorded trails)
     together, switched by the two tabs at the top - one button on the panel."""
@@ -7149,6 +7312,7 @@ class Overlay:
         self._geowalk_button = tile("Auto Walk", "\uE805", auto_walk)
         self._patrol_button = tile("Patrol", "\uE8EE", patrol)
         tile("Zone", "\uE707", self.open_zone)
+        self._ai_button = tile("AI", "\uE99A", self.open_ai)
         self._walk_button = tile("2 spots", "\uE8AB", autowalk, show=SHOW_TWO_SPOTS)
         self._roam_button = tile("Auto-roam", "\uE909", auto_roam, show=SHOW_AUTO_ROAM)
         if SHOW_SCAN_SHOPS:
@@ -7280,6 +7444,16 @@ class Overlay:
     def _actions_closed(self):
         self._actions_window = None
 
+    def open_ai(self):
+        """AI button: the learning agent's steps (Calibrate / Record / Train / Play / Improve)."""
+        if getattr(self, "_ai_window", None):
+            self._ai_window.lift()
+        else:
+            self._ai_window = AIWindow(self, on_close=self._ai_closed)
+
+    def _ai_closed(self):
+        self._ai_window = None
+
     def open_routes(self):
         """ROUTES button: Spots and Paths together, as two tabs in one window."""
         if getattr(self, "_routes_window", None):
@@ -7390,6 +7564,9 @@ class Overlay:
         self._radar_button.set(active=bool(getattr(self, "_watch_window", None)),
                                danger=bool(watched))
         self._phone_button.set(active=bool(self._phone_window))
+        # AI tile: on while an agent command (Record, Train, Play...) is running.
+        self._ai_button.set(label=f"AI · {ai_task.get()}" if ai_running() else "AI",
+                            active=ai_running())
         # AUTO WALK and PATROL share one walker: show which one is on.
         for button, mode in ((self._geowalk_button, "explore"), (self._patrol_button, "patrol")):
             button.set(active=geowalk_on.is_set() and geowalk_mode.get() == mode)
@@ -7409,7 +7586,8 @@ class Overlay:
         for window in (self._names_editor, self._scan_window, self._instances,
                        self._spam_editor, self._mirror_editor, self._phone_window,
                        getattr(self, "_routes_window", None), getattr(self, "_actions_window", None),
-                       getattr(self, "_zone_window", None), getattr(self, "_watch_window", None)):
+                       getattr(self, "_zone_window", None), getattr(self, "_watch_window", None),
+                       getattr(self, "_ai_window", None)):
             if window:
                 rects.append(window.rect())
         overlay_rects.set(rects)
@@ -8539,6 +8717,94 @@ def _phone_click(body):
     return None
 
 
+# The phone's on-screen keyboard: named keys besides 1 character and F1-F12.
+PHONE_NAMED_KEYS = {"Enter": 0x0D, "Esc": 0x1B, "Tab": 0x09, "Space": 0x20, "Backspace": 0x08,
+                    "Up": 0x26, "Down": 0x28, "Left": 0x25, "Right": 0x27, "Delete": 0x2E,
+                    "Home": 0x24, "End": 0x23, "PageUp": 0x21, "PageDown": 0x22, "Insert": 0x2D}
+PHONE_EXTENDED_KEYS = {0x26, 0x28, 0x25, 0x27, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x2D}  # arrows and friends
+PHONE_MODIFIERS = {"shift": 0x10, "ctrl": 0x11, "alt": 0x12}
+PHONE_TEXT_MAX = 200  # characters in one chat line from the phone
+
+
+def _phone_key_event(vk, up=False):
+    """One key going down or up as a hardware scan code; arrows, Delete,
+    Home... also need the "extended" flag, or Windows reads them as the
+    number pad's keys."""
+    flags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if up else 0)
+    if vk in PHONE_EXTENDED_KEYS:
+        flags |= 0x0001  # KEYEVENTF_EXTENDEDKEY
+    return keyboard_input(flags, vk=vk, scan=scan_code(vk))
+
+
+def _phone_game_in_front():
+    """Bring the game the phone is looking at to the front (keys only ever go
+    to a game window). False if there is no game."""
+    hwnd = game_hwnd()
+    if hwnd not in game_windows():
+        return False
+    if user32.GetForegroundWindow() != hwnd:
+        switch_to_game(hwnd)
+        time.sleep(0.15)  # let it come to the front
+    return user32.GetForegroundWindow() == hwnd
+
+
+def _phone_key(body):
+    """A key on the phone's keyboard: press it in the game being streamed,
+    with Shift / Ctrl / Alt held if they were ticked."""
+    name = str(body.get("key", "")).strip()
+    vk = PHONE_NAMED_KEYS.get(name)
+    if vk is None:
+        vk = spam_key_vk(name) if name else None
+    if vk is None:
+        return "Unknown key."
+    mods = body.get("mods") or []
+    if not isinstance(mods, list) or any(m not in PHONE_MODIFIERS for m in mods):
+        return "Bad modifier."
+    modifiers = [PHONE_MODIFIERS[m] for m in dict.fromkeys(mods)]
+    if _typing_lock.locked():
+        return "Still typing a line - try again in a moment."
+    if not _phone_game_in_front():
+        return "No game to type in."
+    events = ([_phone_key_event(m) for m in modifiers] + [_phone_key_event(vk)]
+              + [_phone_key_event(vk, up=True)]
+              + [_phone_key_event(m, up=True) for m in reversed(modifiers)])
+    for event in events:  # one at a time, so a game polling the keyboard sees each
+        send_inputs([event])
+        time.sleep(0.02)
+    print(f"PHONE: key {'+'.join([m.title() for m in dict.fromkeys(mods)] + [name])}")
+    return None
+
+
+def _phone_text(body):
+    """The phone's chat line: in the game being streamed, Enter (open the
+    chat), the text, Enter (send it). Typed in the background so the phone
+    gets its answer at once."""
+    text = " ".join(str(body.get("text", "")).split())[:PHONE_TEXT_MAX]
+    if not text:
+        return "Nothing to type."
+    if game_hwnd() not in game_windows():
+        return "No game to type in."
+    if not _typing_lock.acquire(blocking=False):
+        return "Still typing the previous line."
+
+    def run():
+        try:
+            if not _phone_game_in_front():
+                print("PHONE: the game didn't come to the front - the chat line wasn't typed.")
+                return
+            wait_for_keys_released()
+            press_key(VK_RETURN)
+            time.sleep(INVITE_CHAT_OPEN_DELAY_SECONDS)
+            type_text(text)
+            press_key(VK_RETURN)
+            print(f"PHONE: typed a chat line ({len(text)} characters).")
+        finally:
+            _typing_lock.release()
+
+    threading.Thread(target=run, name="phone-text", daemon=True).start()
+    return None
+
+
 def _phone_spam_settings(body):
     """The phone's Spam settings: the same as SPAMEDIT - the Spam keys, the
     time between keys, and each character's keys for "Other windows".
@@ -8613,6 +8879,10 @@ def _phone_action(action, game=None, body=None):
         return _phone_click(body or {})
     if action == "pointer":
         return _phone_pointer(body or {})
+    if action == "key":
+        return _phone_key(body or {})
+    if action == "text":
+        return _phone_text(body or {})
     if action == "spam_settings":
         return _phone_spam_settings(body or {})
     if action == "cp_names":
@@ -8690,6 +8960,8 @@ def _make_phone_handler():
                 return self._send(401, {"error": "login"})
             if url.path == "/api/state":
                 return self._send(200, _phone_state())
+            if url.path == "/api/frame.jpg":
+                return self._frame(parse_qs(url.query))
             if url.path == "/api/stream.mjpg":
                 return self._stream()
             m = re.fullmatch(r"/api/(shot|preview)/(\d+)\.jpg", url.path)
@@ -8700,6 +8972,40 @@ def _make_phone_handler():
                     return self._send(404, {"error": "no picture yet"})
                 return self._send(200, shot[1], "image/jpeg")
             return self._send(404, {"error": "not found"})
+
+        def _frame(self, query):
+            """The game screen one frame at a time, pulled by the phone: it asks
+            for a frame newer than the one it has (?after=N), shows it, and
+            only then asks for the next. Only one frame is ever on its way, so
+            the picture can't fall behind on a slow connection - a slow link
+            just gets fewer frames a second, never a growing delay. Waits up
+            to 2 s for a new frame; 204 if none came."""
+            try:
+                after = int((query.get("after") or ["-1"])[0])
+            except ValueError:
+                after = -1
+            try:
+                import socket
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            with _phone_frame_ready:
+                _phone_frame_ready.wait_for(
+                    lambda: _phone_frame["seq"] != after and _phone_frame["jpeg"], timeout=2)
+                seq, jpeg = _phone_frame["seq"], _phone_frame["jpeg"]
+            phone_last_seen.set(time.monotonic())  # keep the pictures coming
+            if not jpeg or seq == after:
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(jpeg)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Seq", str(seq))
+            self.end_headers()
+            self.wfile.write(jpeg)
 
         def _stream(self):
             """The game screen as a live MJPEG stream: an endless series of
@@ -9137,7 +9443,33 @@ PHONE_APP_HTML = r"""<!doctype html>
   body.full { overflow:hidden; }
   body.full .screen { position:fixed; inset:0; z-index:10; margin:0; border:none; border-radius:0;
                       aspect-ratio:auto; width:100vw; height:100vh; background:#000; }
+  body.full.kbopen .screen { height:calc(100vh - var(--kbh, 0px)); }
   body.full .badge { top:12px; left:12px; }
+  .fs.kbb { right:52px; font-size:17px; }
+  .fs.kbb.on { background:var(--accent); color:#1b1006; border-color:var(--accent); }
+  #kb { display:none; background:var(--card); border:1px solid var(--edge); border-radius:12px;
+        padding:8px; margin-bottom:12px; -webkit-user-select:none; user-select:none; }
+  body.kbopen #kb { display:block; }
+  body.full #kb { position:fixed; left:0; right:0; bottom:0; z-index:12; margin:0; border-radius:12px 12px 0 0;
+                  background:rgba(14,15,17,.86); border-bottom:none; padding:6px 8px calc(6px + env(safe-area-inset-bottom)); }
+  body.full.kbopen .screen { bottom:var(--kbh, 0px); height:auto; }
+  body.full #kb .row { gap:4px; margin-bottom:3px; }
+  body.full #kb .k { padding:5px 0; font-size:12px; border-radius:6px; }
+  body.full #kb .chat { margin-top:3px; }
+  body.full #kb .chat input, body.full #kb .chat button { padding:4px 10px; }
+  #kb .row { display:flex; gap:5px; margin-bottom:5px; }
+  #kb .row:last-child { margin-bottom:0; }
+  #kb .k { flex:1 1 0; min-width:0; padding:9px 0; font-size:14px; font-weight:600; border-radius:8px;
+           background:#1d1f23; border:1px solid var(--edge); color:var(--text); text-align:center; }
+  #kb .k.w15 { flex-grow:1.5; } #kb .k.w2 { flex-grow:2; } #kb .k.w4 { flex-grow:4; }
+  #kb .k.dim { color:var(--soft); font-weight:400; font-size:13px; }
+  #kb .k.on { background:rgba(208,138,78,.22); border-color:var(--accent); color:#f3c9a3; }
+  #kb .k.hit { background:var(--accent); color:#1b1006; }
+  #kb .page { display:none; } #kb .page.show { display:block; }
+  #kb .chat { display:flex; gap:6px; margin-top:6px; }
+  #kb .chat input { flex:1; min-width:0; font:inherit; color:var(--text); background:#0b0c0e;
+                    border:1px solid var(--edge); border-radius:8px; padding:8px 10px; }
+  #kb .chat button { padding:8px 14px; background:var(--accent); color:#1b1006; border:none; }
   @keyframes tap { from { transform:scale(.4); opacity:1; } to { transform:scale(1.4); opacity:0; } }
   .screen .none { color:var(--muted); font-size:13px; padding:0 20px; text-align:center; }
   .badge { position:absolute; top:8px; left:8px; font-size:11px; font-weight:700; letter-spacing:.8px;
@@ -9199,7 +9531,24 @@ PHONE_APP_HTML = r"""<!doctype html>
 </div>
 
 <div id="app">
-  <div class="screen" id="screen"><span class="none">Waiting for the game screen…</span><span class="badge" id="sbadge" style="display:none"></span><button class="fs" id="fsbtn" title="Full screen">⛶</button></div>
+  <div class="screen" id="screen"><span class="none">Waiting for the game screen…</span><span class="badge" id="sbadge" style="display:none"></span><button class="fs kbb" id="kbbtn" title="Keyboard">⌨</button><button class="fs" id="fsbtn" title="Full screen">⛶</button></div>
+  <div id="kb">
+    <div class="page show" data-page="game">
+      <div class="row"><button class="k dim">F1</button><button class="k dim">F2</button><button class="k dim">F3</button><button class="k dim">F4</button><button class="k dim">F5</button><button class="k dim">F6</button></div>
+      <div class="row"><button class="k dim">F7</button><button class="k dim">F8</button><button class="k dim">F9</button><button class="k dim">F10</button><button class="k dim">F11</button><button class="k dim">F12</button></div>
+      <div class="row"><button class="k">1</button><button class="k">2</button><button class="k">3</button><button class="k">4</button><button class="k">5</button><button class="k">6</button><button class="k">7</button><button class="k">8</button><button class="k">9</button><button class="k">0</button></div>
+      <div class="row"><button class="k dim w15" data-key="Esc">Esc</button><button class="k dim w15" data-key="Tab">Tab</button><button class="k" data-key="Up">↑</button><button class="k dim w15" data-key="Backspace">⌫</button><button class="k dim w15" data-key="Enter">Enter</button></div>
+      <div class="row"><button class="k" data-key="Left">←</button><button class="k" data-key="Down">↓</button><button class="k" data-key="Right">→</button><button class="k dim w4" data-key="Space">Space</button></div>
+    </div>
+    <div class="page" data-page="abc">
+      <div class="row"><button class="k">q</button><button class="k">w</button><button class="k">e</button><button class="k">r</button><button class="k">t</button><button class="k">y</button><button class="k">u</button><button class="k">i</button><button class="k">o</button><button class="k">p</button></div>
+      <div class="row" style="padding:0 4%"><button class="k">a</button><button class="k">s</button><button class="k">d</button><button class="k">f</button><button class="k">g</button><button class="k">h</button><button class="k">j</button><button class="k">k</button><button class="k">l</button></div>
+      <div class="row"><button class="k">z</button><button class="k">x</button><button class="k">c</button><button class="k">v</button><button class="k">b</button><button class="k">n</button><button class="k">m</button><button class="k dim w15" data-key="Backspace">⌫</button></div>
+      <div class="row"><button class="k dim w15" data-key="Esc">Esc</button><button class="k dim w4" data-key="Space">Space</button><button class="k dim w15" data-key="Enter">Enter</button></div>
+    </div>
+    <div class="row" style="margin-top:5px"><button class="k dim mod" data-mod="shift">Shift</button><button class="k dim mod" data-mod="ctrl">Ctrl</button><button class="k dim mod" data-mod="alt">Alt</button><button class="k dim" id="kbpage">ABC</button><button class="k dim" id="kbhide">Hide</button></div>
+    <div class="chat"><input id="kbtext" maxlength="200" placeholder="Chat line - sent with Enter" enterkeyhint="send"><button id="kbsend">Send</button></div>
+  </div>
   <div class="under"><span class="dot cu"></span><span class="name" id="sname">—</span><span class="target" id="target"></span></div>
 
   <div class="card">
@@ -9468,15 +9817,37 @@ $("#cpSave").onclick = async () => {
 };
 // The game screen: an MJPEG stream - the PC keeps sending frames over one
 // connection and the <img> shows each as it arrives.
+// The game screen, pulled one frame at a time: ask for a newer frame, show
+// it, then ask again. Only one frame is ever on its way, so the picture never
+// falls behind - on a slow connection it just updates less often.
+let streamGen = 0;
 function startStream() {
   const box = $("#screen");
   if (box.querySelector("img.stream") || document.hidden || !token) return;
   const img = document.createElement("img");
   img.className = "stream";
-  img.onerror = () => { img.remove(); setTimeout(startStream, 1500); };
-  img.onload = () => box.querySelector(".none")?.remove();
-  img.src = `/api/stream.mjpg?t=${encodeURIComponent(token)}&r=${Date.now()}`;
   box.prepend(img);
+  const gen = ++streamGen;
+  let seq = -1, shown = null;
+  (async function pull() {
+    while (gen === streamGen && img.isConnected) {
+      try {
+        const r = await fetch(`/api/frame.jpg?after=${seq}`, {headers: {"X-Token": token}, cache: "no-store"});
+        if (r.status === 401) { token = ""; localStorage.removeItem("l2h-token"); showLogin(); break; }
+        if (r.status === 204) continue;  // no new frame yet (the game isn't changing)
+        if (!r.ok) throw new Error("frame " + r.status);
+        seq = Number(r.headers.get("X-Frame-Seq"));
+        const url = URL.createObjectURL(await r.blob());
+        await new Promise(done => { img.onload = img.onerror = done; img.src = url; });
+        if (shown) URL.revokeObjectURL(shown);
+        shown = url;
+        box.querySelector(".none")?.remove();
+      } catch (e) {
+        await new Promise(done => setTimeout(done, 1500));  // lost the PC: try again shortly
+      }
+    }
+    if (shown) URL.revokeObjectURL(shown);
+  })();
 }
 // The game screen on the phone works like the PC's mouse:
 //  - tap: left click on that spot;
@@ -9580,6 +9951,56 @@ function startStream() {
   box.addEventListener("pointerup", e => finish(e));
   box.addEventListener("pointercancel", () => finish(null));
 })();
+// The on-screen keyboard: each key is pressed in the game being streamed.
+// Shift / Ctrl / Alt stay lit for the next key only (tap again to cancel).
+(function () {
+  const kb = $("#kb"), mods = new Set();
+  function sizeKb() {  // in full screen the game picture ends where the keyboard starts
+    document.body.style.setProperty("--kbh", document.body.classList.contains("kbopen") ? kb.offsetHeight + "px" : "0px");
+  }
+  function showKb(on) {
+    document.body.classList.toggle("kbopen", on);
+    $("#kbbtn").classList.toggle("on", on);
+    try { localStorage.setItem("l2h-kb", on ? "1" : ""); } catch (e) {}
+    sizeKb();
+  }
+  function setMods() {
+    kb.querySelectorAll(".mod").forEach(b => b.classList.toggle("on", mods.has(b.dataset.mod)));
+  }
+  $("#kbbtn").addEventListener("click", e => { e.stopPropagation(); showKb(!document.body.classList.contains("kbopen")); });
+  $("#kbhide").addEventListener("click", () => showKb(false));
+  $("#kbpage").addEventListener("click", () => {
+    const abc = kb.querySelector('[data-page="game"]').classList.contains("show");
+    kb.querySelector('[data-page="game"]').classList.toggle("show", !abc);
+    kb.querySelector('[data-page="abc"]').classList.toggle("show", abc);
+    $("#kbpage").textContent = abc ? "F / 123" : "ABC";
+    sizeKb();
+  });
+  kb.querySelectorAll(".mod").forEach(b => b.addEventListener("click", () => {
+    mods.has(b.dataset.mod) ? mods.delete(b.dataset.mod) : mods.add(b.dataset.mod); setMods();
+  }));
+  kb.querySelectorAll(".page .k").forEach(b => {
+    b.addEventListener("pointerdown", e => {
+      e.preventDefault();  // no focus change, no double-tap zoom
+      const key = b.dataset.key || b.textContent.trim();
+      b.classList.add("hit"); setTimeout(() => b.classList.remove("hit"), 140);
+      if (navigator.vibrate) navigator.vibrate(8);
+      const body = {action: "key", key: key, mods: Array.from(mods)};
+      mods.clear(); setMods();
+      api("/api/action", body).catch(err => { if (err.message !== "login") toast(err.message); });
+    });
+  });
+  async function sendLine() {
+    const input = $("#kbtext"), text = input.value.trim();
+    if (!text) { toast("Type a line first"); return; }
+    try { await api("/api/action", {action: "text", text: text}); input.value = ""; toast("Sent"); }
+    catch (err) { if (err.message !== "login") toast(err.message); }
+  }
+  $("#kbsend").addEventListener("click", sendLine);
+  $("#kbtext").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); sendLine(); } });
+  window.addEventListener("resize", sizeKb);
+  try { if (localStorage.getItem("l2h-kb")) showKb(true); } catch (e) {}
+})();
 // Full screen: the game screen fills the phone, turned to landscape. In the
 // Android app the app does it (window.L2App); in a browser, Chrome does.
 function setFull(on) {
@@ -9599,6 +10020,7 @@ $("#fsbtn").addEventListener("click", e => { e.stopPropagation(); setFull(!docum
 document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement && !window.L2App) {
   document.body.classList.remove("full"); $("#fsbtn").textContent = "⛶"; } });
 function stopStream() {
+  streamGen++;  // ends the frame-pulling loop
   const img = $("#screen img.stream");
   if (img) { img.onerror = null; img.src = ""; img.remove(); }
 }
@@ -9652,6 +10074,7 @@ def main():
     def stop_workers():
         for _, stop in workers:
             stop.set()
+        ai_stop()  # don't leave the agent playing (or holding keys) with no way to stop it
 
     try:
         # The overlay runs on the main thread until Quit or Ctrl+C. Other
