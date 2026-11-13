@@ -1183,13 +1183,19 @@ def target_ocr_loop(stop_event):
 
 
 _mem_readers = {}  # game pid -> l2_reader.Reader (or False if it couldn't open)
+_mem_readers_lock = threading.RLock()
 
 
 def _mem_reader_for(pid):
     """A memory reader for game process `pid`, opened once and reused. None if
     it can't be opened (e.g. not running as administrator)."""
-    if pid in _mem_readers:
-        return _mem_readers[pid] or None
+    with _mem_readers_lock:
+        if pid in _mem_readers:
+            return _mem_readers[pid] or None
+        return _open_mem_reader(pid)
+
+
+def _open_mem_reader(pid):
     try:
         tools = os.path.join(SCRIPT_DIR, "tools")
         if tools not in sys.path:
@@ -1359,13 +1365,51 @@ def name_from_memory(hwnd):
         return None
 
 
+def _process_exited(handle):
+    """True if the process behind this open handle has ended."""
+    code = wt.DWORD()
+    return bool(handle) and bool(_k32.GetExitCodeProcess(handle, ctypes.byref(code))) \
+        and code.value != 259  # STILL_ACTIVE
+
+
+def forget_closed_games():
+    """Drop everything kept for game windows that have closed and game
+    processes that have ended, so a long session with clients restarting
+    doesn't pile it up: their memory readers (each holds an open handle that
+    keeps the ended process's record alive in Windows, plus its name cache),
+    their last phone screenshot and preview, and their per-window notes."""
+    with _mem_readers_lock:
+        live_pids = {_window_pid(h) for h in game_windows()}
+        for pid, reader in list(_mem_readers.items()):
+            if pid in live_pids:
+                continue
+            if reader is False or reader.h is None or _process_exited(reader.h):
+                _mem_readers.pop(pid, None)
+                if reader:
+                    reader.close()
+                    print(f"MEMORY: game process {pid} has ended - its reader is closed.")
+    changed = False
+    for store in (character_names, _name_candidates, _status_spot, phone_shots, phone_previews):
+        for hwnd in [h for h in list(store) if not _u32.IsWindow(h)]:
+            store.pop(hwnd, None)
+            changed = changed or store is character_names
+    for hwnd in [h for h in list(_ress_cant_see) if not _u32.IsWindow(h)]:
+        _ress_cant_see.discard(hwnd)
+    if changed:
+        save_character_names()
+
+
 def name_memory_loop(stop_event):
     """Keep character_names filled from each game's memory, so the Multibar,
     SpamEdit, MirrorEdit and phone label every window by character without OCR
     or stealing focus. The front-bringing OCR discovery stays only as a fallback
     for windows memory can't read (e.g. the helper isn't elevated)."""
+    next_forget = 0.0
     while not stop_event.is_set():
         try:
+            if time.monotonic() >= next_forget:
+                next_forget = time.monotonic() + 30
+                forget_closed_games()
             changed = False
             for hwnd in game_windows():
                 name = name_from_memory(hwnd)
@@ -5360,10 +5404,16 @@ _k32.OpenProcess.restype = wt.HANDLE
 _k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
                                             ctypes.POINTER(wt.DWORD)]
 _k32.CloseHandle.argtypes = [wt.HANDLE]
+_k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
 _process_names = {}  # pid -> program file name, lower case
+PROCESS_NAME_FORGET = 60.0  # s: Windows reuses process ids, so names are looked up again this often
+_process_names_since = [time.monotonic()]
 
 
 def _process_name(pid):
+    if time.monotonic() - _process_names_since[0] > PROCESS_NAME_FORGET:
+        _process_names.clear()  # also keeps it from growing with every program ever seen
+        _process_names_since[0] = time.monotonic()
     if pid not in _process_names:
         name = ""
         handle = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
@@ -8546,6 +8596,7 @@ def phone_loop(stop_event):
     while not stop_event.is_set():
         started = time.monotonic()
         release_stuck_phone_drag()
+        release_stuck_phone_keys()
         if started >= next_origin_check:
             next_origin_check = started + 10
             check_tunnel_origin()
@@ -9052,9 +9103,50 @@ def _phone_game_in_front():
     return user32.GetForegroundWindow() == hwnd
 
 
+PHONE_KEY_TIMEOUT = 1.5  # a held key the phone stopped confirming is let go after this long
+PHONE_KEY_MIN_HOLD = 0.04  # a key is down at least this long, so the game sees it
+_phone_held = {}  # vk -> {"name", "mods": [modifier vks], "down": t, "last": t}
+_phone_held_lock = threading.Lock()
+
+
+def _phone_key_up(vk):
+    """Let go of a key held from the phone (and the modifiers held with it,
+    unless another held key still uses them)."""
+    with _phone_held_lock:
+        held = _phone_held.pop(vk, None)
+        if not held:
+            return
+        wait = PHONE_KEY_MIN_HOLD - (time.monotonic() - held["down"])
+        if wait > 0:
+            time.sleep(wait)
+        send_inputs([_phone_key_event(vk, up=True)])
+        still = {m for h in _phone_held.values() for m in h["mods"]}
+        for m in reversed(held["mods"]):
+            if m not in still:
+                time.sleep(0.01)
+                send_inputs([_phone_key_event(m, up=True)])
+
+
+def release_stuck_phone_keys(everything=False):
+    """Let go of keys the phone held but stopped confirming (lost connection,
+    app closed mid-press), so nothing stays pressed on the PC."""
+    now = time.monotonic()
+    with _phone_held_lock:
+        stuck = [vk for vk, h in _phone_held.items()
+                 if everything or now - h["last"] > PHONE_KEY_TIMEOUT]
+    for vk in stuck:
+        print("PHONE: a held key wasn't confirmed by the phone any more - letting it go.")
+        _phone_key_up(vk)
+
+
 def _phone_key(body):
-    """A key on the phone's keyboard: press it in the game being streamed,
-    with Shift / Ctrl / Alt held if they were ticked."""
+    """A key on the phone's keyboard, in the game being streamed, with
+    Shift / Ctrl / Alt if they were ticked. kind: "tap" (press and release),
+    "down" (press and keep it held), "hold" (still held - the phone repeats
+    this while the finger stays on the key), "up" (let go)."""
+    kind = str(body.get("kind", "tap"))
+    if kind not in ("tap", "down", "hold", "up"):
+        return "Bad key event."
     name = str(body.get("key", "")).strip()
     vk = PHONE_NAMED_KEYS.get(name)
     if vk is None:
@@ -9065,10 +9157,32 @@ def _phone_key(body):
     if not isinstance(mods, list) or any(m not in PHONE_MODIFIERS for m in mods):
         return "Bad modifier."
     modifiers = [PHONE_MODIFIERS[m] for m in dict.fromkeys(mods)]
+    if kind == "up":  # always honoured, wherever the focus is: never leave a key down
+        _phone_key_up(vk)
+        return None
+    if kind == "hold":
+        with _phone_held_lock:
+            if vk in _phone_held:
+                _phone_held[vk]["last"] = time.monotonic()
+                return None
+        return "That key isn't held."
     if _typing_lock.locked():
         return "Still typing a line - try again in a moment."
     if not _phone_game_in_front():
         return "No game to type in."
+    if kind == "down":
+        _phone_key_up(vk)  # a press we never heard the end of
+        with _phone_held_lock:
+            already = {m for h in _phone_held.values() for m in h["mods"]}
+            for m in modifiers:
+                if m not in already:
+                    send_inputs([_phone_key_event(m)])
+                    time.sleep(0.01)
+            send_inputs([_phone_key_event(vk)])
+            now = time.monotonic()
+            _phone_held[vk] = {"name": name, "mods": modifiers, "down": now, "last": now}
+        print(f"PHONE: holding {'+'.join([m.title() for m in dict.fromkeys(mods)] + [name])}")
+        return None
     events = ([_phone_key_event(m) for m in modifiers] + [_phone_key_event(vk)]
               + [_phone_key_event(vk, up=True)]
               + [_phone_key_event(m, up=True) for m in reversed(modifiers)])
@@ -10434,16 +10548,38 @@ function startStream() {
   kb.querySelectorAll(".mod").forEach(b => b.addEventListener("click", () => {
     mods.has(b.dataset.mod) ? mods.delete(b.dataset.mod) : mods.add(b.dataset.mod); setMods();
   }));
+  // A key stays held on the PC for as long as the finger stays on it: "down"
+  // on touch, "hold" every 400 ms while it's there (if those stop - lost
+  // connection - the PC lets go by itself), "up" when the finger lifts. Each
+  // key's messages are sent one after another, so "up" never overtakes "down".
   kb.querySelectorAll(".page .k").forEach(b => {
+    const key = b.dataset.key || b.textContent.trim();
+    let chain = Promise.resolve(), timer = 0, held = false;
+    function send(kind, extra) {
+      const body = Object.assign({action: "key", kind: kind, key: key}, extra || {});
+      chain = chain.then(() => api("/api/action", body))
+        .catch(err => { if (err.message !== "login" && kind !== "hold") toast(err.message); });
+    }
+    function release() {
+      if (!held) return;
+      held = false; clearInterval(timer); b.classList.remove("hit");
+      send("up");
+    }
     b.addEventListener("pointerdown", e => {
       e.preventDefault();  // no focus change, no double-tap zoom
-      const key = b.dataset.key || b.textContent.trim();
-      b.classList.add("hit"); setTimeout(() => b.classList.remove("hit"), 140);
+      if (held) return;
+      held = true;
+      try { b.setPointerCapture(e.pointerId); } catch (err) {}
+      b.classList.add("hit");
       if (navigator.vibrate) navigator.vibrate(8);
-      const body = {action: "key", key: key, mods: Array.from(mods)};
+      send("down", {mods: Array.from(mods)});
       mods.clear(); setMods();
-      api("/api/action", body).catch(err => { if (err.message !== "login") toast(err.message); });
+      timer = setInterval(() => send("hold"), 400);
     });
+    b.addEventListener("pointerup", release);
+    b.addEventListener("pointercancel", release);
+    b.addEventListener("lostpointercapture", release);
+    b.addEventListener("contextmenu", e => e.preventDefault());
   });
   async function sendLine() {
     const input = $("#kbtext"), text = input.value.trim();
