@@ -36,6 +36,7 @@ py -3.14 -m PyInstaller --noconfirm --onefile --console --uac-admin --name "L2 H
     --hidden-import l2_geodata --hidden-import l2_minimap --hidden-import l2_recorder `
     --hidden-import l2_replay --hidden-import l2_reader `
     --collect-all capstone --hidden-import pefile --collect-submodules ordlookup `
+    --collect-all av `
     --exclude-module torch --exclude-module torchvision `
     --exclude-module transformers "$here\random_clicker.py"
 Get-Item "$here\L2 Helper.exe" | Select-Object FullName, Length, LastWriteTime

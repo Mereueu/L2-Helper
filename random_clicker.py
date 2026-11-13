@@ -8542,7 +8542,7 @@ def phone_loop(stop_event):
         start_phone_server()
         if phone_settings.get("internet"):
             start_tunnel()
-    next_previews = next_origin_check = 0.0
+    next_previews = next_origin_check = next_video_jpeg = 0.0
     while not stop_event.is_set():
         started = time.monotonic()
         release_stuck_phone_drag()
@@ -8555,8 +8555,16 @@ def phone_loop(stop_event):
             continue
         tiles = multibar_tiles.get() or []
         front = user32.GetForegroundWindow()
+        # While a phone gets H.264 video, the JPEG of the game in front is only
+        # kept fresh for its MultiView tile (every 2 s), not every frame.
+        video = phone_video_active()
+        jpeg_due = not video or started >= next_video_jpeg
+        if video and jpeg_due:
+            next_video_jpeg = started + 2.0
         try:
-            if front in game_windows():
+            if not jpeg_due:
+                pass
+            elif front in game_windows():
                 gx, gy, gw, gh = game_client_rect(front)
                 out_h = max(1, round(gh * PHONE_SHOT_WIDTH / gw))
                 frame = encode_jpeg(*capture_scaled(gx, gy, gw, gh, PHONE_SHOT_WIDTH, out_h),
@@ -8594,6 +8602,302 @@ def publish_phone_frame(game, jpeg):
     with _phone_frame_ready:
         _phone_frame.update(seq=_phone_frame["seq"] + 1, game=game, jpeg=jpeg)
         _phone_frame_ready.notify_all()
+
+
+# --- PHONE video: H.264, the way Chrome Remote Desktop does it ----------------
+# Instead of a JPEG per frame, the game screen is captured with Windows' Desktop
+# Duplication (FFmpeg's ddagrab - on the graphics card, steady 60 fps, resized
+# there too), encoded as H.264 on the graphics card (NVENC, else Quick Sync,
+# Media Foundation, or x264 in software) and sent over a WebSocket. After each
+# keyframe only what changed goes out, so it's ~2.5 Mbit/s instead of ~14. The
+# phone decodes it with the browser's own video decoder (WebCodecs - https
+# pages only, i.e. the internet link; on plain http it keeps the JPEG frames).
+# Flow control: the phone acknowledges every frame it has shown, and no new
+# frame is encoded while PHONE_VIDEO_INFLIGHT are unacknowledged - so the
+# picture can't fall behind; a slow link just gets fewer frames a second.
+
+PHONE_VIDEO_WIDTH = 960  # px wide (the height follows the game's shape)
+PHONE_VIDEO_FPS = 30
+PHONE_VIDEO_BITRATE = 2_500_000  # bits a second
+PHONE_VIDEO_INFLIGHT = 2  # frames on their way before the next one waits
+PHONE_VIDEO_GOP_SECONDS = 2  # a keyframe at least this often
+PHONE_VIDEO_ACK_TIMEOUT = 6.0  # a phone that acknowledges nothing for this long is dropped
+# Tried in order: (FFmpeg encoder, its pixel format, low-latency options).
+PHONE_VIDEO_ENCODERS = (
+    ("h264_nvenc", "yuv420p", {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0",
+                               "rc": "cbr", "forced-idr": "1", "profile": "main"}),
+    ("h264_qsv", "nv12", {"preset": "veryfast", "async_depth": "1", "look_ahead": "0",
+                          "forced_idr": "1", "profile": "main"}),
+    ("h264_mf", "nv12", {"scenario": "display_remoting", "hw_encoding": "1"}),
+    ("libx264", "yuv420p", {"preset": "ultrafast", "tune": "zerolatency", "profile": "main"}),
+)
+
+_video = {"clients": set(), "thread": None}
+_video_lock = threading.Lock()
+_video_available = {}  # "ok": PyAV importable (looked up once)
+
+
+def phone_video_available():
+    """True if PyAV (FFmpeg) is there, so phones can get H.264 video."""
+    if "ok" not in _video_available:
+        try:
+            import av  # noqa: F401
+            import numpy  # noqa: F401
+            _video_available["ok"] = True
+        except Exception as e:
+            print(f"PHONE: no H.264 video ({e}) - phones get JPEG frames.")
+            _video_available["ok"] = False
+    return _video_available["ok"]
+
+
+def phone_video_active():
+    with _video_lock:
+        return bool(_video["clients"])
+
+
+class _PhoneVideoClient:
+    """One phone receiving video: what's waiting to be sent to it and which
+    frames it hasn't acknowledged yet."""
+
+    def __init__(self):
+        self.lock = threading.Condition()
+        self.queue = []  # [(kind "text" / "bin", data)]
+        self.unacked = []  # frame numbers sent, not yet acknowledged
+        self.need_key = True  # it can only start decoding at a keyframe
+        self.config = None  # (codec, width, height) last told to it
+        self.last_ack = time.monotonic()
+        self.closed = False
+
+    def push(self, kind, data, seq=None):
+        with self.lock:
+            self.queue.append((kind, data))
+            if seq is not None:
+                self.unacked.append(seq)
+            self.lock.notify_all()
+
+    def ack(self, seq):
+        with self.lock:
+            self.unacked = [s for s in self.unacked if s > seq]
+            self.last_ack = time.monotonic()
+
+    def inflight(self):
+        with self.lock:
+            return len(self.unacked)
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.lock.notify_all()
+
+
+def phone_video_add(client):
+    with _video_lock:
+        _video["clients"].add(client)
+        if _video["thread"] is None:
+            _video["thread"] = threading.Thread(target=_phone_video_loop, name="phone-video",
+                                                daemon=True)
+            _video["thread"].start()
+
+
+def phone_video_remove(client):
+    with _video_lock:
+        _video["clients"].discard(client)
+    client.close()
+
+
+def _video_clients_or_stop():
+    """The phones receiving video; if there are none, the video thread ends
+    (decided under the lock, so a phone joining right now starts a new one)."""
+    with _video_lock:
+        if not _video["clients"]:
+            _video["thread"] = None
+            return None
+        return list(_video["clients"])
+
+
+def _open_video_encoder(width, height):
+    """The first H.264 encoder from PHONE_VIDEO_ENCODERS that works on this
+    PC: (codec context, name, pixel format). Each is tried on a throwaway
+    frame first - some open fine but can't encode (no such graphics card)."""
+    import av
+    from fractions import Fraction
+
+    def make(name, pix_fmt, options):
+        ctx = av.codec.CodecContext.create(name, "w")
+        ctx.width, ctx.height, ctx.pix_fmt = width, height, pix_fmt
+        ctx.time_base = Fraction(1, 1000)  # pts in milliseconds
+        ctx.framerate = Fraction(PHONE_VIDEO_FPS, 1)
+        ctx.bit_rate = PHONE_VIDEO_BITRATE
+        ctx.gop_size = PHONE_VIDEO_FPS * PHONE_VIDEO_GOP_SECONDS
+        ctx.max_b_frames = 0  # B-frames would make frames wait for later ones
+        ctx.options = dict(options)
+        ctx.open()
+        return ctx
+
+    errors = []
+    for name, pix_fmt, options in PHONE_VIDEO_ENCODERS:
+        try:
+            probe = make(name, pix_fmt, options)
+            frame = av.VideoFrame(width, height, pix_fmt)
+            frame.pts = 0
+            probe.encode(frame)
+            return make(name, pix_fmt, options), name, pix_fmt
+        except Exception as e:
+            errors.append(f"{name}: {str(e)[:80]}")
+    raise RuntimeError("no H.264 encoder works here (" + "; ".join(errors) + ")")
+
+
+def _avc_codec(data):
+    """The WebCodecs codec string ("avc1.4d401f") from the SPS in a keyframe,
+    or None if there's no SPS in it."""
+    i = 0
+    while True:
+        i = data.find(b"\x00\x00\x01", i)
+        if i < 0 or i + 7 > len(data):
+            return None
+        if data[i + 3] & 0x1F == 7:  # NAL type 7 = SPS
+            return "avc1." + data[i + 4:i + 7].hex()
+        i += 3
+
+
+class _VideoSource:
+    """Frames of the game in use for the video: Desktop Duplication while it's
+    in front (falling back to GDI if that can't be used for its spot on the
+    screen), its MultiView preview while it's behind other windows."""
+
+    def __init__(self):
+        self.grab = self.frames = self.spot = None
+        self.bad_spots = set()  # (rect, size) where ddagrab couldn't start
+
+    def close(self):
+        if self.grab is not None:
+            try:
+                self.grab.close()
+            except Exception:
+                pass
+        self.grab = self.frames = self.spot = None
+
+    @staticmethod
+    def _from_bgra(captured, width, height):
+        import av
+        import numpy as np
+        w, h, pixels = captured
+        array = np.frombuffer(pixels, np.uint8).reshape(h, w, 4)
+        return av.VideoFrame.from_ndarray(array, format="bgra").reformat(
+            width=width, height=height, format="yuv420p")
+
+    def frame(self, hwnd, width, height):
+        import av
+        if user32.GetForegroundWindow() == hwnd:
+            x, y, w, h = game_client_rect(hwnd)
+            spot = ((x, y, w, h), (width, height))
+            if spot != self.spot and spot not in self.bad_spots:
+                self.close()
+                try:
+                    self.grab = av.open(
+                        f"ddagrab=output_idx=0:framerate={PHONE_VIDEO_FPS}:offset_x={x}:"
+                        f"offset_y={y}:video_size={w}x{h}:draw_mouse=0,hwdownload,format=bgra,"
+                        f"scale={width}:{height}:flags=area,format=yuv420p", format="lavfi")
+                    self.frames = self.grab.decode(video=0)
+                    self.spot = spot
+                except Exception as e:
+                    print(f"PHONE: Desktop Duplication can't capture there ({str(e)[:80]}) "
+                          "- using the slower GDI capture.")
+                    self.close()
+                    self.bad_spots.add(spot)
+            if self.frames is not None:
+                try:
+                    return next(self.frames)
+                except Exception:
+                    self.close()  # display change, lost device...: open it again next time
+                    return None
+            return self._from_bgra(capture_scaled(x, y, w, h, width, height), width, height)
+        tile = next((t for t in (multibar_tiles.get() or []) if t[0] == hwnd), None)
+        if tile:
+            return self._from_bgra(capture_region(*tile[1:]), width, height)
+        return None
+
+
+def _phone_video_loop():
+    """Capture, encode and hand out frames while any phone receives video."""
+    from av.video.frame import PictureType
+    source = _VideoSource()
+    encoder, size, pix_fmt, seq = None, None, None, 0
+    started = time.monotonic()
+    next_frame = 0.0
+    try:
+        while True:
+            clients = _video_clients_or_stop()
+            if clients is None:
+                return
+            now = time.monotonic()
+            for client in clients:  # a phone that went quiet (lost connection)
+                if client.inflight() and now - client.last_ack > PHONE_VIDEO_ACK_TIMEOUT:
+                    print("PHONE: a phone stopped acknowledging video - dropping it.")
+                    phone_video_remove(client)
+            clients = [c for c in clients if not c.closed]
+            if not clients or any(c.inflight() >= PHONE_VIDEO_INFLIGHT for c in clients):
+                time.sleep(0.004)  # wait for the phone to catch up: no frame piles up
+                continue
+            if now < next_frame:
+                time.sleep(min(0.01, next_frame - now))
+                continue
+            next_frame = now + 1 / PHONE_VIDEO_FPS
+            hwnd = game_hwnd()
+            if hwnd not in game_windows():
+                time.sleep(0.2)
+                continue
+            _, _, gw, gh = game_client_rect(hwnd)
+            if gw <= 0 or gh <= 0:
+                time.sleep(0.2)
+                continue
+            width = PHONE_VIDEO_WIDTH
+            height = max(2, round(gh * width / gw / 2) * 2)  # even, as H.264 wants
+            frame = source.frame(hwnd, width, height)
+            if frame is None:
+                time.sleep(0.1)
+                continue
+            if encoder is None or size != (width, height):
+                encoder, name, pix_fmt = _open_video_encoder(width, height)
+                size = (width, height)
+                print(f"PHONE: video {width}x{height} at up to {PHONE_VIDEO_FPS} fps, "
+                      f"encoded with {name}.")
+                for client in clients:
+                    client.need_key = True
+            if frame.format.name != pix_fmt:
+                frame = frame.reformat(format=pix_fmt)
+            frame.pts = int((time.monotonic() - started) * 1000)
+            if any(c.need_key for c in clients):
+                frame.pict_type = PictureType.I  # a phone that just joined starts here
+            for packet in encoder.encode(frame):
+                data, key = bytes(packet), packet.is_keyframe
+                codec = _avc_codec(data) if key else None
+                if key and not codec and encoder.extradata:
+                    data = bytes(encoder.extradata) + data  # put the SPS / PPS in front
+                    codec = _avc_codec(data)
+                seq += 1
+                for client in clients:
+                    if client.need_key and not key:
+                        continue
+                    if key:
+                        client.need_key = False
+                        if codec and client.config != (codec, width, height):
+                            client.config = (codec, width, height)
+                            client.push("text", json.dumps({"type": "config", "codec": codec,
+                                                            "width": width, "height": height}))
+                    client.push("bin", struct.pack(">BI", 1 if key else 0, seq) + data, seq)
+    except Exception as e:
+        print(f"PHONE: video stopped ({e}) - phones fall back to JPEG frames.")
+        _video_available["ok"] = False  # don't offer it again this run
+        with _video_lock:
+            stuck = list(_video["clients"])
+            _video["clients"].clear()
+            _video["thread"] = None
+        for client in stuck:
+            client.push("text", json.dumps({"type": "error", "error": str(e)}))
+            client.close()
+    finally:
+        source.close()
 
 def _phone_state():
     front = user32.GetForegroundWindow()
@@ -8962,6 +9266,8 @@ def _make_phone_handler():
                 return self._send(200, _phone_state())
             if url.path == "/api/frame.jpg":
                 return self._frame(parse_qs(url.query))
+            if url.path == "/api/video":
+                return self._video_socket()
             if url.path == "/api/stream.mjpg":
                 return self._stream()
             m = re.fullmatch(r"/api/(shot|preview)/(\d+)\.jpg", url.path)
@@ -9006,6 +9312,95 @@ def _make_phone_handler():
             self.send_header("X-Frame-Seq", str(seq))
             self.end_headers()
             self.wfile.write(jpeg)
+
+        def _video_socket(self):
+            """GET /api/video as a WebSocket: the game screen as H.264 (see
+            _phone_video_loop). Out: a JSON config message before the first
+            keyframe, then one binary message per frame (1 byte keyframe flag,
+            4 bytes frame number, the H.264 data). In: 4-byte frame numbers,
+            the phone's acknowledgements."""
+            key = self.headers.get("Sec-WebSocket-Key")
+            if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+                return self._send(400, {"error": "WebSocket only."})
+            if not phone_video_available():
+                return self._send(501, {"error": "No video encoder - use JPEG frames."})
+            server = phone_server.get()
+            accept = base64.b64encode(hashlib.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            self.close_connection = True
+            self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                              "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept
+                              + "\r\n\r\n").encode())
+            self.wfile.flush()
+            try:
+                import socket
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            client = _PhoneVideoClient()
+            write_lock = threading.Lock()
+
+            def send(opcode, payload):
+                n = len(payload)
+                head = bytes([0x80 | opcode]) + (
+                    bytes([n]) if n < 126 else
+                    bytes([126]) + struct.pack(">H", n) if n < 65536 else
+                    bytes([127]) + struct.pack(">Q", n))
+                with write_lock:
+                    self.wfile.write(head + payload)
+                    self.wfile.flush()
+
+            def read_exact(n):
+                data = self.rfile.read(n)
+                if len(data) < n:
+                    raise ConnectionError("closed")
+                return data
+
+            def reader():
+                try:
+                    while not client.closed:
+                        b0, b1 = read_exact(2)
+                        opcode, n = b0 & 0x0F, b1 & 0x7F
+                        if n == 126:
+                            n = struct.unpack(">H", read_exact(2))[0]
+                        elif n == 127:
+                            n = struct.unpack(">Q", read_exact(8))[0]
+                        if n > 1 << 16:
+                            break  # the phone only ever sends tiny messages
+                        mask = read_exact(4) if b1 & 0x80 else b"\0\0\0\0"
+                        data = bytes(c ^ mask[i % 4] for i, c in enumerate(read_exact(n)))
+                        if opcode == 8:  # close
+                            break
+                        if opcode == 9:  # ping
+                            send(0xA, data)
+                        elif opcode in (1, 2) and len(data) >= 4:
+                            client.ack(struct.unpack(">I", data[:4])[0])
+                            phone_last_seen.set(time.monotonic())
+                except (OSError, ValueError, ConnectionError):
+                    pass
+                finally:
+                    phone_video_remove(client)
+
+            threading.Thread(target=reader, name="phone-video-in", daemon=True).start()
+            phone_video_add(client)
+            print(f"PHONE: H.264 video to {self.client_address[0]}.")
+            try:
+                while not client.closed and phone_server.get() is server:
+                    with client.lock:
+                        client.lock.wait_for(lambda: client.queue or client.closed, timeout=1)
+                        items, client.queue = client.queue, []
+                    for kind, data in items:
+                        send(1 if kind == "text" else 2,
+                             data.encode() if kind == "text" else data)
+                    phone_last_seen.set(time.monotonic())
+            except (OSError, ConnectionError):
+                pass
+            finally:
+                phone_video_remove(client)
+                try:
+                    send(8, b"")
+                except (OSError, ConnectionError):
+                    pass
 
         def _stream(self):
             """The game screen as a live MJPEG stream: an endless series of
@@ -9085,6 +9480,8 @@ def start_phone_server():
         save_phone_settings()
     print(f"PHONE: on - open http://{(local_addresses() or ['this-pc'])[0]}:{PHONE_PORT} "
           f"on your phone (PIN {phone_settings['pin']}).")
+    if phone_video_available():
+        print("PHONE: H.264 video ready (used over the https internet link).")
     return True
 
 
@@ -9431,7 +9828,7 @@ PHONE_APP_HTML = r"""<!doctype html>
   .label { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:1.2px; margin:0 2px 8px; }
   .screen { position:relative; background:#0b0c0e; border:1px solid var(--edge); border-radius:12px;
             overflow:hidden; aspect-ratio:16/9; margin-bottom:8px; display:flex; align-items:center; justify-content:center; }
-  .screen img { width:100%; height:100%; object-fit:contain; display:block;
+  .screen img, .screen canvas { width:100%; height:100%; object-fit:contain; display:block;
                 -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; pointer-events:none; }
   .screen { touch-action:none; -webkit-user-select:none; user-select:none; }
   .tap { position:absolute; width:34px; height:34px; margin:-17px 0 0 -17px; border-radius:50%;
@@ -9821,9 +10218,65 @@ $("#cpSave").onclick = async () => {
 // it, then ask again. Only one frame is ever on its way, so the picture never
 // falls behind - on a slow connection it just updates less often.
 let streamGen = 0;
+// H.264 video, decoded by the browser (WebCodecs): only on https pages (the
+// internet link). Falls back to the JPEG frames if it isn't there or fails.
+let videoOk = window.isSecureContext && "VideoDecoder" in window && "WebSocket" in window;
+let videoFails = 0;
+function startVideo(box, gen) {
+  const cv = document.createElement("canvas");
+  cv.className = "stream"; cv.width = 16; cv.height = 9;
+  box.prepend(cv);
+  const ctx = cv.getContext("2d");
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/video?t=${encodeURIComponent(token)}`);
+  ws.binaryType = "arraybuffer";
+  let dec = null, gotKey = false, shown = false, ended = false;
+  const ackBuf = new ArrayBuffer(4), ackView = new DataView(ackBuf);
+  function ack(seq) { ackView.setUint32(0, seq); if (ws.readyState === 1) ws.send(ackBuf); }
+  function stop() {
+    ended = true;
+    try { ws.close(); } catch (e) {}
+    try { if (dec && dec.state !== "closed") dec.close(); } catch (e) {}
+  }
+  cv._stop = stop;
+  function fail() {
+    if (ended) return;
+    stop();
+    if (gen !== streamGen) return;
+    cv.remove();
+    if (!shown && ++videoFails >= 3) videoOk = false;  // never worked: JPEG from now on
+    setTimeout(startStream, shown ? 500 : 1000);
+  }
+  ws.onmessage = ev => {
+    if (gen !== streamGen) { stop(); return; }
+    if (typeof ev.data === "string") {
+      const m = JSON.parse(ev.data);
+      if (m.type === "error") { videoOk = false; fail(); return; }
+      if (m.type !== "config") return;
+      if (!dec) dec = new VideoDecoder({
+        output: f => {
+          ctx.drawImage(f, 0, 0, cv.width, cv.height);
+          const seq = f.timestamp; f.close(); ack(seq);
+          if (!shown) { shown = true; videoFails = 0; box.querySelector(".none")?.remove(); }
+        },
+        error: () => fail(),
+      });
+      try { dec.configure({codec: m.codec, codedWidth: m.width, codedHeight: m.height, optimizeForLatency: true}); }
+      catch (e) { videoOk = false; fail(); return; }
+      cv.width = m.width; cv.height = m.height; gotKey = false;
+      return;
+    }
+    const v = new DataView(ev.data), key = v.getUint8(0) === 1, seq = v.getUint32(1);
+    if (key) gotKey = true;
+    if (!dec || dec.state !== "configured" || !gotKey) { ack(seq); return; }
+    try { dec.decode(new EncodedVideoChunk({type: key ? "key" : "delta", timestamp: seq, data: new Uint8Array(ev.data, 5)})); }
+    catch (e) { ack(seq); fail(); }
+  };
+  ws.onerror = ws.onclose = () => fail();
+}
 function startStream() {
   const box = $("#screen");
-  if (box.querySelector("img.stream") || document.hidden || !token) return;
+  if (box.querySelector(".stream") || document.hidden || !token) return;
+  if (videoOk) { startVideo(box, ++streamGen); return; }
   const img = document.createElement("img");
   img.className = "stream";
   box.prepend(img);
@@ -9861,11 +10314,13 @@ function startStream() {
 
   // Where the picture really is inside the box (it's letterboxed to fit).
   function picture() {
-    const img = box.querySelector("img.stream");
-    if (!img || !img.naturalWidth) return null;
+    const img = box.querySelector(".stream");
+    const nw = img ? (img.naturalWidth || (img.tagName === "CANVAS" && img.width > 16 ? img.width : 0)) : 0;
+    const nh = img ? (img.naturalHeight || (img.tagName === "CANVAS" ? img.height : 0)) : 0;
+    if (!nw || !nh) return null;
     const r = img.getBoundingClientRect();
-    const scale = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
-    const w = img.naturalWidth * scale, h = img.naturalHeight * scale;
+    const scale = Math.min(r.width / nw, r.height / nh);
+    const w = nw * scale, h = nh * scale;
     return {left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, w: w, h: h};
   }
   function showRing(x, y, cls, keep) {
@@ -10021,8 +10476,8 @@ document.addEventListener("fullscreenchange", () => { if (!document.fullscreenEl
   document.body.classList.remove("full"); $("#fsbtn").textContent = "⛶"; } });
 function stopStream() {
   streamGen++;  // ends the frame-pulling loop
-  const img = $("#screen img.stream");
-  if (img) { img.onerror = null; img.src = ""; img.remove(); }
+  const img = $("#screen .stream");
+  if (img) { if (img._stop) img._stop(); img.onerror = null; if (img.tagName === "IMG") img.src = ""; img.remove(); }
 }
 async function refresh() {
   clearTimeout(refresh.timer);
