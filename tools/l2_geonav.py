@@ -25,8 +25,7 @@ reaching them, and follow them.
   new path round it.
 - A fight (Auto Hunt has a target): hold still, no /loc; after it, read
   /loc again and plan from there. In L2 Helper this is the AUTO WALK button.
-- Safety (in L2 Helper, which reads HP and the attack icon): HP below LOW_HP
-  with no fight - sit (/sit) until RESTED_HP, then /stand; the character
+- Safety (in L2 Helper, which reads HP and the attack icon): the character
   dead (HP empty) or a player attacking - the walk stops.
 No left clicks. Esc stops it (from the command line). Log and pictures:
 Capture\\geonav\\<name>_<time>\\.
@@ -81,6 +80,11 @@ WASD_LEARN_MOVE = 24  # world units moved before the observed heading is trusted
 CLEAN_MIN = 70  # world units/sec: a move at least this fast counts as clean (unobstructed) for calibrating cam0
 FACE_TOL = 22  # degrees: within this of the waypoint we just roll forward; past it we tap the arrows to turn
 BIG_TURN = 70  # degrees off the waypoint beyond which we stop and turn in place (pulsing forward) instead of barreling on
+# Hunt zone: a fight may drag us out of it a little, but not far. More than
+# ZONE_OUT_MARGIN past the zone's edge, the walker turns the game's Auto Hunt
+# off (Z), walks back, and once inside the zone turns Auto Hunt on again (Z).
+ZONE_OUT_MARGIN = 200  # world units past the radius
+AUTO_HUNT_VK = 0x5A  # Z: the game's Auto Hunt on/off
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
 HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
 ATTACK_RANGE = 100  # world units: this close to a wanted monster, select and attack it
@@ -164,8 +168,6 @@ LOC_RE = re.compile(r"Current\s*location\s*[:;.]?\s*(-?\d[\d,.]*)\s*/\s*(-?\d[\d
                     re.I)
 MAX_SPEED = 300  # world units per second: a /loc further off than this is misread
 FIGHT_GRACE = 1.5  # seconds after a fight (target gone) before walking on
-LOW_HP = 0.4  # HP share below which we stop and sit (with no fight going on)...
-RESTED_HP = 0.9  # ...until it's back up to this
 REST_MAX = 300  # seconds of sitting at most, then walk on anyway
 DEAD_READINGS = 3  # HP read as empty this many times in a row (a second apart): dead
 user32 = ctypes.windll.user32
@@ -889,6 +891,8 @@ class GeoWalker:
         self.zone_mode = zone_radius is not None
         self.zone_center = tuple(zone_center[:2]) if zone_center else None
         self.zone_radius = zone_radius
+        self.returning = False      # out of the zone: walking back, fights ignored
+        self._hunt_off = False      # we turned Auto Hunt off (Z) to walk back; turn it on again
         # Monster type ids to go for (empty = roam to any). A shared set, so the
         # helper's "Add target" updates it live.
         self.wanted_types = wanted_types if wanted_types is not None else set()
@@ -974,7 +978,7 @@ class GeoWalker:
         """A monster is being fought right now (Auto Hunt has a target): from
         the memory reader when it's up, else the fallback check. Off unless
         fight_pause is set."""
-        if not self.fight_pause:
+        if not self.fight_pause or self.returning:  # heading back into the zone: no fight holds us
             return False
         if self.reader is not None and getattr(self.reader, "target_off", None) is not None:
             try:
@@ -1074,9 +1078,56 @@ class GeoWalker:
                 self._reengage_t = now
                 self._press_vk(self.attack_key)
 
+    def _zone_distance(self, pos=None):
+        """How far we are from the hunt zone's centre (memory position unless
+        `pos` is given), or None if not in a zone / position unknown."""
+        if not (self.zone_mode and self.zone_center and self.zone_radius):
+            return None
+        if pos is None:
+            if self.reader is None:
+                return None
+            try:
+                pos = self.reader.location()
+            except Exception:
+                return None
+            if pos is None:
+                return None
+        return math.dist(pos[:2], self.zone_center)
+
+    def _toggle_auto_hunt(self):
+        """Press Z (the game's Auto Hunt on/off) - only with the game in
+        front. True if pressed."""
+        if user32.GetForegroundWindow() != self.game or self.busy():
+            return False
+        self.release_all()
+        self._press_vk(AUTO_HUNT_VK)
+        return True
+
+    def _out_of_zone(self, dist):
+        return dist is not None and dist > self.zone_radius + ZONE_OUT_MARGIN
+
+    def _start_return(self, dist):
+        """Dragged too far out: Auto Hunt off (Z), then walk back in."""
+        self.returning = True
+        self._engaged_addr = None
+        self._hunt_off = self._toggle_auto_hunt()
+        self.note(f"out of the zone ({dist - self.zone_radius:.0f} units past its edge) - "
+                  f"{'Auto Hunt off (Z), ' if self._hunt_off else ''}walking back in")
+
+    def _end_return(self, dist):
+        """Back inside the zone: Auto Hunt on again (Z) if we turned it off."""
+        self.returning = False
+        if self._hunt_off and self._toggle_auto_hunt():
+            self._hunt_off = False
+            self.note(f"back inside the zone ({dist:.0f} units from the centre) - Auto Hunt on (Z)")
+        else:
+            self.note(f"back inside the zone ({dist:.0f} units from the centre)")
+
     def wait_until_free(self):
         """Hold still while there's a fight (or the game isn't in front);
-        True if we had to wait (then where we are must be read again)."""
+        True if we had to wait (then where we are must be read again). In a
+        hunt zone, a fight that has carried us out of it ends the wait: we
+        drop the target and walk back in."""
         if self.can_act():
             return False
         self.release_all()
@@ -1086,6 +1137,11 @@ class GeoWalker:
         free_since = None
         while True:
             self.check()
+            if not self.returning:
+                dist = self._zone_distance()
+                if self._out_of_zone(dist):
+                    self._start_return(dist)
+                    return True
             if self.can_act():
                 free_since = free_since or time.monotonic()
                 if time.monotonic() - free_since >= FIGHT_GRACE:
@@ -1111,35 +1167,6 @@ class GeoWalker:
             if lock is not None:
                 lock.release()
 
-    def rest_if_low(self):
-        """HP low and no fight: stop and sit (/sit) until HP is back up to
-        RESTED_HP, then stand (/stand). Auto Hunt fights whatever comes - we
-        sit down again after it. True if we rested (then where we are must
-        be read again)."""
-        if self.hp is None or self.hp >= LOW_HP or not self.can_act():
-            return False
-        self.note(f"HP {self.hp:.0%} - sitting until it's back to {RESTED_HP:.0%}")
-        self.release_all()
-        start, sitting, free_since = time.monotonic(), False, time.monotonic()
-        while self.hp is not None and self.hp < RESTED_HP:
-            self.check()
-            if time.monotonic() - start > REST_MAX:
-                self.note(f"still HP {self.hp:.0%} after {REST_MAX} s - walking on")
-                break
-            if not self.can_act():  # a fight: Auto Hunt stands up for it
-                sitting, free_since = False, None
-            elif free_since is None:
-                free_since = time.monotonic()
-            elif not sitting and time.monotonic() - free_since >= FIGHT_GRACE:
-                sitting = self.command("/sit")
-            time.sleep(0.5)
-        if sitting and self.can_act():
-            self.command("/stand")
-            time.sleep(1.5)  # getting up takes a moment
-        self.note(f"rested (HP {self.hp:.0%})" if self.hp is not None else "rested")
-        return True
-
-    # -- where am I
     def _open_reader(self):
         """Open the memory reader for this game, if we can. It gives the exact
         position instantly and silently - no /loc to type, no stopping to read
@@ -1298,6 +1325,9 @@ class GeoWalker:
             self.note("ERROR:\n" + traceback.format_exc())
         finally:
             self.release_all()
+            if self._hunt_off and self._toggle_auto_hunt():  # we turned it off: leave it as we found it
+                self._hunt_off = False
+                self.note("walk ended while walking back - Auto Hunt on again (Z)")
             self.note(f"reached {self.reached} goals, stuck {self.stuck} times")
             if self.rec is not None:
                 self.rec.close()
@@ -1641,7 +1671,7 @@ class GeoWalker:
             self.check()
             # A fight (or the game not in front), or low HP: hold still (or
             # sit), then start afresh from /loc.
-            if self.wait_until_free() or self.rest_if_low():
+            if self.wait_until_free():
                 loc = self._start_here()
                 if loc is None:
                     return
@@ -1662,6 +1692,26 @@ class GeoWalker:
                     mloc = None
                 if mloc is not None:
                     pos[0], pos[1], z = float(mloc[0]), float(mloc[1]), float(mloc[2])
+            # Hunt zone: dragged more than ZONE_OUT_MARGIN past its edge, Auto
+            # Hunt goes off (Z) and we walk back toward the centre, ignoring
+            # fights; inside the zone again, Auto Hunt goes back on (Z).
+            if self.zone_mode and self.zone_center is not None:
+                dist = self._zone_distance()
+                if dist is None:
+                    dist = self._zone_distance(pos)
+                if dist is not None:
+                    if not self.returning and self._out_of_zone(dist):
+                        self._start_return(dist)
+                        goal, path = self.zone_center, None
+                    elif self.returning and dist <= self.zone_radius:
+                        self._end_return(dist)
+                        goal, path = None, None
+                        continue
+                    elif self.returning:
+                        if not self._hunt_off:  # Z couldn't be pressed (game not in front): try again
+                            self._hunt_off = self._toggle_auto_hunt()
+                        if goal != self.zone_center:
+                            goal, path = self.zone_center, None
             # On a path with a wanted list: divert to the nearest wanted monster
             # near us, let Auto Hunt kill it, then carry on along the breadcrumbs.
             if (self.path_mode and self.wanted_types and self.reader is not None
@@ -1676,7 +1726,8 @@ class GeoWalker:
                     goal, path = (route[0] if route else goal), None
             # Close to a wanted monster (on a path or in a hunt zone): target it
             # and attack - don't rely on the game's Auto Hunt grabbing any mob.
-            if (self.path_mode or self.zone_mode) and self.wanted_types and self.attack_key:
+            if (self.path_mode or self.zone_mode) and self.wanted_types and self.attack_key \
+                    and not self.returning:
                 self._engage_wanted(pos)
             # Stuck on a path/WASD walk: pinned against something and not moving
             # toward the goal (the wall sensor stopped us but there's no way on

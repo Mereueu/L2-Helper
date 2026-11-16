@@ -55,8 +55,7 @@ A Windows overlay helper for Lineage II (PC version).
   change while it walks, it has bumped into something the geodata lacks: it marks that spot as an
   obstacle (`learned_obstacles.json`, used by later walks),
   steps back and goes round it.
-  Safety: HP under 40% (no fight) - it sits (`/sit`) until 90%, then stands and walks on; the
-  character dead or a player attacking (the pink attack icon) - it stops.
+  Safety: the character dead or a player attacking (the pink attack icon) - it stops.
 - **Patrol / Routes**: up to 4 saved spots ("Save here" types `/loc` and keeps the place, named
   after the game's "Near ..." name); Patrol walks between them round and round, with routes of
   waypoints over several geodata regions for far spots, pausing for Auto Hunt fights. The Routes

@@ -11,9 +11,10 @@ to move it; the clicker never clicks on it.
 A second background thread saves a screenshot of the primary screen to
 screenshot.png once per second, overwriting the previous one.
 
-A third background thread reads the target window at the top middle of
-the screen with the Windows OCR engine once per second. The latest target
-name is available from current_target.get(). OCR needs:
+The current target (name and id) is read straight from the game's memory
+by target_memory_loop; the latest target name is current_target.get().
+Windows OCR is still used elsewhere (A. Ress accept dialogs, name scans) and
+needs:
     py -3.14 -m pip install winrt-runtime winrt-Windows.Media.Ocr
         winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams
         winrt-Windows.Foundation winrt-Windows.Foundation.Collections
@@ -1214,26 +1215,49 @@ def _open_mem_reader(pid):
         return None
 
 
+def _set_target(name):
+    """The current target for everything that asks (current_target): the
+    Target display, the phone, Auto Walk's fight pause, Party Ress. Logged when
+    it changes."""
+    if name != current_target.get():
+        print(f"Target: {name}" if name else "Target: none")
+        current_target.set(name)
+
+
 def target_memory_loop(stop_event):
-    """Poll the current target's template id and HP straight from memory (no
-    OCR) into target_mem, for the Target display. OCR keeps running for the
-    player-name features (Party Ress, Retaliate)."""
+    """The current target of the game in front, straight from its memory (no
+    OCR): its template id and name into target_mem (the Target display) and its
+    name into current_target. A new target counts as a target at once; its
+    name follows when found (the first look-up of an object can take a moment)."""
+    last_cid = None
     while not stop_event.is_set():
         try:
             front = user32.GetForegroundWindow()
             reader = _mem_reader_for(_window_pid(front)) if front in game_windows() else None
             if reader is None:
-                target_mem.set(None)  # no memory: let OCR drive the display
+                target_mem.set(None)
+                _set_target(None)
+                last_cid = None
             elif reader.has_target():
+                cid, kind = reader.target_cid(), reader.target_type()
+                if cid != last_cid:  # a new target: it's there now, name or not
+                    last_cid = cid
+                    if not reader._cid_names.get((cid or 0) & 0xFFFFFFFF):
+                        target_mem.set({"id": kind, "name": None})
+                        _set_target(f"ID {kind}")
                 try:
                     name = reader.target_name()  # cached per cid; scans on a new target
                 except Exception:
                     name = None
-                target_mem.set({"id": reader.target_type(), "name": name})
+                target_mem.set({"id": kind, "name": name})
+                _set_target(name or f"ID {kind}")
             else:
                 target_mem.set({"id": None})  # memory on, nothing selected
+                _set_target(None)
+                last_cid = None
         except Exception:
             target_mem.set(None)
+            _set_target(None)
         stop_event.wait(TARGET_MEM_INTERVAL)
 
 
@@ -2322,7 +2346,7 @@ async def _resurrect(engine, name, dead_hwnd, healer, healer_hwnd):
                 continue
             break
         else:
-            if ocr_status.get() == "on":
+            if target_mem.get() is not None:  # memory could read it: it really isn't them
                 print(f"PARTY RESS: clicked {name} in the party window, but the target is "
                       f"{current_target.get() or 'nothing'} - giving up.")
                 return False
@@ -2609,8 +2633,7 @@ GEOWALK_FOLDER = os.path.join(CAPTURE_DIR, "geonav")
 WALK_SPOTS_PATH = os.path.join(SCRIPT_DIR, "walk_spots.json")
 WALK_SPOT_SLOTS = 4
 # While walking: how often to read HP (status window) and look for the attack
-# icon - a player attacking or the character dead stops the walk, low HP
-# makes it sit (tools\l2_geonav.py: LOW_HP, RESTED_HP).
+# icon - a player attacking or the character dead stops the walk.
 GEOWALK_VITALS_SECONDS = 1.0
 
 
@@ -8971,7 +8994,7 @@ def _phone_state():
     return {
         "games": games,
         "multibar_open": bool(multibar_tiles.get()),
-        "target": current_target.get() if status == "on" else None,
+        "target": current_target.get(),
         "ocr": status,
         "toggles": {"spam": spam_on.is_set(), "retaliate": retaliate_on.is_set(),
                     "ress": ress_on.is_set(), "party": party_on.is_set(),
@@ -10645,7 +10668,6 @@ def main():
     workers = [
         start_background(clicker_loop, "clicker"),
         start_background(screenshot_loop, "screenshots"),
-        start_background(target_ocr_loop, "target-ocr"),
         start_background(target_memory_loop, "target-memory"),
         start_background(name_memory_loop, "name-memory"),
         start_background(player_watch_loop, "player-watch"),
