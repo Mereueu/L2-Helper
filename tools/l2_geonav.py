@@ -85,6 +85,10 @@ BIG_TURN = 70  # degrees off the waypoint beyond which we stop and turn in place
 # off (Z), walks back, and once inside the zone turns Auto Hunt on again (Z).
 ZONE_OUT_MARGIN = 200  # world units past the radius
 AUTO_HUNT_VK = 0x5A  # Z: the game's Auto Hunt on/off
+# Spam keeps pressing skills while we walk back, so the target the fight had
+# stays selected: Esc it right after Z, and again (at most this often) if a
+# target shows up while walking back.
+ZONE_ESC_EVERY = 1.0
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
 HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
 ATTACK_RANGE = 100  # world units: this close to a wanted monster, select and attack it
@@ -893,6 +897,7 @@ class GeoWalker:
         self.zone_radius = zone_radius
         self.returning = False      # out of the zone: walking back, fights ignored
         self._hunt_off = False      # we turned Auto Hunt off (Z) to walk back; turn it on again
+        self._return_esc_t = 0.0    # when we last pressed Esc while walking back
         # Monster type ids to go for (empty = roam to any). A shared set, so the
         # helper's "Add target" updates it live.
         self.wanted_types = wanted_types if wanted_types is not None else set()
@@ -1106,13 +1111,26 @@ class GeoWalker:
     def _out_of_zone(self, dist):
         return dist is not None and dist > self.zone_radius + ZONE_OUT_MARGIN
 
+    def _drop_target(self):
+        """Esc off the current target (only with the game in front)."""
+        if user32.GetForegroundWindow() != self.game or self.busy():
+            return False
+        self._press_vk(VK_ESCAPE)
+        self._engaged_addr = None
+        self._return_esc_t = time.monotonic()
+        return True
+
     def _start_return(self, dist):
-        """Dragged too far out: Auto Hunt off (Z), then walk back in."""
+        """Dragged too far out: Auto Hunt off (Z), the target dropped (Esc - Spam
+        would otherwise keep fighting it), then walk back in."""
         self.returning = True
         self._engaged_addr = None
         self._hunt_off = self._toggle_auto_hunt()
+        time.sleep(0.1)
+        dropped = self._drop_target()
         self.note(f"out of the zone ({dist - self.zone_radius:.0f} units past its edge) - "
-                  f"{'Auto Hunt off (Z), ' if self._hunt_off else ''}walking back in")
+                  f"{'Auto Hunt off (Z), ' if self._hunt_off else ''}"
+                  f"{'target dropped (Esc), ' if dropped else ''}walking back in")
 
     def _end_return(self, dist):
         """Back inside the zone: Auto Hunt on again (Z) if we turned it off."""
@@ -1710,6 +1728,12 @@ class GeoWalker:
                     elif self.returning:
                         if not self._hunt_off:  # Z couldn't be pressed (game not in front): try again
                             self._hunt_off = self._toggle_auto_hunt()
+                        if now - self._return_esc_t >= ZONE_ESC_EVERY:
+                            try:
+                                if self.reader is not None and self.reader.has_target():
+                                    self._drop_target()  # Spam's skills picked one up again
+                            except Exception:
+                                pass
                         if goal != self.zone_center:
                             goal, path = self.zone_center, None
             # On a path with a wanted list: divert to the nearest wanted monster
