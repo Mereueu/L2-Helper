@@ -1346,6 +1346,10 @@ class GeoWalker:
             if self._hunt_off and self._toggle_auto_hunt():  # we turned it off: leave it as we found it
                 self._hunt_off = False
                 self.note("walk ended while walking back - Auto Hunt on again (Z)")
+            try:
+                r.geowalk_zone_center.set(None)  # the Hunt Zone map falls back to your position
+            except Exception:
+                pass
             self.note(f"reached {self.reached} goals, stuck {self.stuck} times")
             if self.rec is not None:
                 self.rec.close()
@@ -1513,6 +1517,10 @@ class GeoWalker:
         self.note(f"start at {loc} (region {G.region_of(*loc[:2])})")
         if self.zone_mode and self.zone_center is None:
             self.zone_center = (float(loc[0]), float(loc[1]))
+            try:
+                r.geowalk_zone_center.set(self.zone_center)  # for the Hunt Zone map
+            except Exception:
+                pass
         if self.zone_mode:
             self.note(f"hunt zone: roaming within {self.zone_radius:.0f} units of "
                       f"{self.zone_center[0]:.0f},{self.zone_center[1]:.0f}")

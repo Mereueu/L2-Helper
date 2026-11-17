@@ -2589,6 +2589,12 @@ geowalk_zone_radius = LatestValue()  # world-unit radius, while HUNT ZONE is on
 geowalk_status = LatestValue()  # the walker's latest note (shown as a live status line)
 zone_radius_value = LatestValue()  # last radius typed in the Hunt Zone window
 zone_radius_value.set(800.0)
+geowalk_zone_center = LatestValue()  # (x, y) the running hunt zone is centred on, else None
+# The Hunt Zone window's live top-down map: a loop fills it while the window is
+# open, the window draws the zone circle over it.
+ZONE_MAP_INTERVAL = 0.25
+zone_map_open = LatestValue()   # True while the Hunt Zone window is open
+zone_map_data = LatestValue()   # {"char":(x,y), "center":(x,y)|None, "actors":[(x,y,kind)]}
 wanted_types = set()  # NPC template ids the hunt zone goes for (empty = any); shared with the walker
 # Keys (action-bar slots you configure in game) to select the nearest target
 # and to attack it, when the walker gets right next to a wanted monster. Stored
@@ -2776,6 +2782,7 @@ def hunt_zone(radius):
     (Auto Hunt fights whatever you pull). Toggles a walk already on off."""
     if geowalk_on.is_set():
         geowalk_on.clear()
+        geowalk_zone_center.set(None)
         print("HUNT ZONE: off.")
         return
     try:
@@ -4506,6 +4513,34 @@ class RoutesWindow:
         self._on_close()
 
 
+def zone_map_loop(stop_event):
+    """While the Hunt Zone window is open, read the character and the nearby
+    monsters from the front game's memory, for the window's top-down map."""
+    while not stop_event.is_set():
+        try:
+            if not zone_map_open.get():
+                zone_map_data.set(None)
+            else:
+                reader = _game_reader()
+                loc = reader.location() if reader else None
+                if not loc:
+                    zone_map_data.set(None)
+                else:
+                    want = set(wanted_types)
+                    actors = []
+                    for info in (reader.actor_info(a) for a in reader.actors()):
+                        pos, cid = info.get("pos"), info.get("cid")
+                        if not pos or cid in (None, -1, 0):
+                            continue
+                        kind = "wanted" if (want and info.get("type") in want) else "npc"
+                        actors.append((float(pos[0]), float(pos[1]), kind))
+                    zone_map_data.set({"char": (float(loc[0]), float(loc[1])),
+                                       "center": geowalk_zone_center.get(), "actors": actors})
+        except Exception:
+            pass
+        stop_event.wait(ZONE_MAP_INTERVAL)
+
+
 class ZoneWindow:
     """HUNT ZONE window: roam only within a radius of where you stand, so Auto
     Hunt keeps to one area. Stand at the centre, set a radius, press Start here."""
@@ -4523,10 +4558,12 @@ class ZoneWindow:
                       highlightbackground=o.BORDER, highlightcolor=o.BORDER)
         top.bind("<Escape>", lambda _e: self.close())
         self._o = ScaledTheme(overlay, layout_value("zone", OVERLAY_SCALE))
+        zone_map_open.set(True)
         self._build()
         root = overlay.root
         top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
         self._refresh()
+        self._draw_map()
 
     def _build(self):
         o, top = self._o, self.window
@@ -4539,12 +4576,21 @@ class ZoneWindow:
         row.pack(fill="x", pady=(o._px(4), 0))
         tk.Label(row, text="Radius", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(
             side="left", padx=(0, o._px(6)))
+        o._button(row, "−", lambda: self._bump(-100)).pack(side="left", padx=(0, o._px(3)))
         self._radius = tk.Entry(row, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
-                                font=o._font(9), width=8, highlightthickness=1,
+                                font=o._font(9), width=6, justify="center", highlightthickness=1,
                                 highlightbackground=o.FIELD_BORDER)
         self._radius.insert(0, f"{zone_radius_value.get():.0f}")
-        self._radius.pack(side="left", padx=(0, o._px(6)))
-        tk.Label(row, text="world units", bg=o.BG, fg=o.DIM, font=o._font(8)).pack(side="left")
+        self._radius.pack(side="left", padx=(0, o._px(3)))
+        o._button(row, "+", lambda: self._bump(100)).pack(side="left", padx=(0, o._px(6)))
+        tk.Label(row, text="units", bg=o.BG, fg=o.DIM, font=o._font(8)).pack(side="left")
+        # Live top-down map of the zone and the monsters around you.
+        s = o._px(240)
+        self._map = tk.Canvas(body, width=s, height=s, bg=o.FIELD, highlightthickness=1,
+                              highlightbackground=o.FIELD_BORDER, bd=0)
+        self._map.pack(pady=(o._px(8), 0))
+        self._count = tk.Label(body, text="", bg=o.BG, fg=o.GOLD, font=o._font(8))
+        self._count.pack(anchor="w", pady=(o._px(2), 0))
         self._start_button = o._button(body, "Start here", self._toggle)
         self._start_button.pack(anchor="w", pady=(o._px(6), 0))
         tk.Label(body, text="Go only for certain monsters: target one and Add it (leave empty for any).",
@@ -4566,6 +4612,67 @@ class ZoneWindow:
 
     def _toggle(self):
         hunt_zone(self._radius.get())
+
+    def _bump(self, delta):
+        """The - / + buttons: change the radius and keep it 100..5000."""
+        try:
+            value = float(self._radius.get())
+        except (TypeError, ValueError):
+            value = zone_radius_value.get() or 800.0
+        value = max(100.0, min(5000.0, round(value + delta)))
+        self._radius.delete(0, "end")
+        self._radius.insert(0, f"{value:.0f}")
+        zone_radius_value.set(value)
+
+    def _draw_map(self):
+        """Top-down map: the zone circle (the radius typed), your character and
+        the monsters around you, from world coordinates - no camera, no minimap."""
+        if not self.window.winfo_exists():
+            return
+        o, cv = self._o, self._map
+        cv.delete("all")
+        s = int(cv["width"])
+        mid = s / 2
+        try:
+            radius = max(100.0, min(5000.0, float(self._radius.get())))
+        except (TypeError, ValueError):
+            radius = zone_radius_value.get() or 800.0
+        data = zone_map_data.get()
+        if not data:
+            cv.create_text(mid, mid, text="click into the game", fill=o.DIM, font=o._font(8))
+            self._count.configure(text="")
+            self.window.after(200, self._draw_map)
+            return
+        running = data.get("center") is not None
+        center = data.get("center") or data["char"]
+        ppu = (mid - o._px(8)) / (radius * 1.35)  # fit the circle with a margin
+
+        def topx(wx, wy):
+            return mid + (wx - center[0]) * ppu, mid - (wy - center[1]) * ppu
+
+        rr = radius * ppu
+        cv.create_oval(mid - rr / 2, mid - rr / 2, mid + rr / 2, mid + rr / 2,
+                       outline=o.FIELD_BORDER)  # faint half-radius ring
+        cv.create_oval(mid - rr, mid - rr, mid + rr, mid + rr, outline=o.GOLD, width=2)
+        inzone = 0
+        for ax, ay, kind in data["actors"]:
+            x, y = topx(ax, ay)
+            if not (0 <= x <= s and 0 <= y <= s):
+                continue
+            within = math.dist((ax, ay), center) <= radius
+            inzone += within and kind == "wanted" if wanted_types else within
+            col = o.GOLD if kind == "wanted" else (o.TEXT if within else o.DIM)
+            r2 = 3 if kind == "wanted" else 2
+            cv.create_oval(x - r2, y - r2, x + r2, y + r2, fill=col, outline="")
+        cx, cy = topx(*data["char"])
+        cv.create_line(cx - 5, cy + 5, cx, cy - 6, cx + 5, cy + 5, cx, cy + 2,
+                       fill=o.GREEN, width=2)  # a little character marker
+        cv.create_text(o._px(5), s - o._px(4), anchor="sw", text=f"{radius:.0f}u",
+                       fill=o.LABEL, font=o._font(8))
+        what = "wanted monsters" if wanted_types else "monsters"
+        self._count.configure(text=f"{inzone} {what} in the zone"
+                              + ("" if running else "  (centred on you)"))
+        self.window.after(200, self._draw_map)
 
     def _refresh(self):
         if not self.window.winfo_exists():
@@ -4590,6 +4697,7 @@ class ZoneWindow:
         return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
 
     def close(self):
+        zone_map_open.set(False)
         self.window.destroy()
         self._on_close()
 
@@ -10672,6 +10780,7 @@ def main():
         start_background(name_memory_loop, "name-memory"),
         start_background(player_watch_loop, "player-watch"),
         start_background(named_radar_loop, "named-radar"),
+        start_background(zone_map_loop, "zone-map"),
         start_background(spam_loop, "spam"),
         start_background(mirror_loop, "mirror"),
         start_background(mirror_ress_loop, "mirror-ress"),
