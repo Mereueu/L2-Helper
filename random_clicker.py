@@ -3355,6 +3355,18 @@ def post_keys(presses):
         _post_message(hwnd, 0x0101, vk, 1 | (scan_code(vk) << 16) | (3 << 30))  # WM_KEYUP
 
 
+def post_key(hwnd, vk, up=False, repeat=False):
+    """Post a single key-down or key-up to a window that isn't in front, so a
+    key can be HELD across calls (down now, up later) - what the geodata walker
+    needs to drive a background game. repeat=True marks a key-down as an OS
+    autorepeat (previous-state bit set), to sustain a long hold."""
+    sc = scan_code(vk)
+    if up:
+        _post_message(hwnd, 0x0101, vk, 1 | (sc << 16) | (3 << 30))  # WM_KEYUP
+    else:
+        _post_message(hwnd, 0x0100, vk, 1 | (sc << 16) | ((1 << 30) if repeat else 0))  # WM_KEYDOWN
+
+
 def post_click(hwnd, x, y):
     """Left click at (x, y) of the window's picture without moving the real
     mouse, for a window that isn't in front."""
