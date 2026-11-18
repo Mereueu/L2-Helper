@@ -68,7 +68,9 @@ A Windows overlay helper for Lineage II (PC version).
 - **Follow**: the same hunt, but the zone tracks another character you pick instead of standing
   still - so your character keeps killing near them wherever they go. Pick a nearby character from
   the list (names read from memory), set a radius, Start; the zone centre slides onto their live
-  position. The map centres on them (gold diamond) with your character shown too. If they move out
+  position. When they move beyond the hunt circle, your character paths to them over the geodata
+  (round walls, not into them), re-planning as they walk, while Auto Hunt keeps killing on the way.
+  The map centres on them (gold diamond) with your character shown too. If they move out
   of range it holds the last spot until they come back.
 - **AI**: a learning agent that watches you play, then plays by itself and improves from its own
   results. The **AI** tile opens its steps in order: Calibrate bars (mark HP / MP / CP / EXP /

@@ -87,6 +87,7 @@ ZONE_ESC_EVERY = 1.0
 # Follow mode: the hunt zone's centre tracks another character (read live from
 # memory) instead of standing still, so your character hunts wherever they go.
 ANCHOR_REFRESH = 0.35  # seconds between reads of the followed character's position
+FOLLOW_REPLAN = 150  # world units the followed character moves before we re-plan the path to them
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
 HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
 MAX_HUNT_DZ = 800  # world units: ignore a wanted monster this far above/below us - another floor
@@ -862,6 +863,7 @@ class GeoWalker:
         self._anchor_t = 0.0        # when the anchor's position was last read
         self._anchor_seen = False   # have we ever located the anchor
         self._anchor_lost = False   # currently can't find the anchor in range
+        self._follow_at = None      # the anchor position the current follow path was planned to
         self.returning = False      # out of the zone: walking back, fights ignored
         self._hunt_off = False      # we turned Auto Hunt off (Z) to walk back; turn it on again
         self._return_esc_t = 0.0    # when we last pressed Esc while walking back
@@ -1608,6 +1610,7 @@ class GeoWalker:
                     elif self.returning and dist <= self.zone_radius:
                         self._end_return(dist)
                         goal, path = None, None
+                        self._follow_at = None
                         continue
                     elif self.returning:
                         if not self._hunt_off:  # Z couldn't be pressed (game not in front): try again
@@ -1620,6 +1623,17 @@ class GeoWalker:
                                 pass
                         if goal != self.zone_center:
                             goal, path = self.zone_center, None
+                    elif self.anchor_mode and dist > self.zone_radius:
+                        # Follow: outside the hunt circle around the character but
+                        # not yet far enough for a hard return - path to them over
+                        # the geodata (so we round walls instead of walking into
+                        # them), re-planning whenever they move FOLLOW_REPLAN on.
+                        # Auto Hunt stays on, so we still hunt on the way to them.
+                        if self._follow_at is None or math.dist(self.zone_center, self._follow_at) > FOLLOW_REPLAN:
+                            goal, path = self.zone_center, None
+                            self._follow_at = self.zone_center
+                    else:
+                        self._follow_at = None
             # On a path with a wanted list: divert to the nearest wanted monster
             # near us, let Auto Hunt kill it, then carry on along the breadcrumbs.
             if (self.path_mode and self.wanted_types and self.reader is not None
