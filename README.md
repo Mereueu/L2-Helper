@@ -60,6 +60,16 @@ A Windows overlay helper for Lineage II (PC version).
   after the game's "Near ..." name); Patrol walks between them round and round, with routes of
   waypoints over several geodata regions for far spots, pausing for Auto Hunt fights. The Routes
   window holds both the saved Spots and the generated Paths.
+- **Zone**: roam only within a radius of where you stand, so Auto Hunt keeps to one area. The window
+  shows a live top-down map (zone circle, your character, nearby monsters, from memory - no minimap),
+  a radius you can adjust, and "Add target" to go only for certain monster types. Dragged more than
+  200 units past the edge (a fight pulled you out), it turns Auto Hunt off (Z), drops the target
+  (Esc) and walks back in, then turns Auto Hunt on again.
+- **Follow**: the same hunt, but the zone tracks another character you pick instead of standing
+  still - so your character keeps killing near them wherever they go. Pick a nearby character from
+  the list (names read from memory), set a radius, Start; the zone centre slides onto their live
+  position. The map centres on them (gold diamond) with your character shown too. If they move out
+  of range it holds the last spot until they come back.
 - **AI**: a learning agent that watches you play, then plays by itself and improves from its own
   results. The **AI** tile opens its steps in order: Calibrate bars (mark HP / MP / CP / EXP /
   target HP once), Record me, Train, Play, Improve, and Auto (Play + Improve, repeated), with Stop

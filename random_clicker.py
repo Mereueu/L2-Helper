@@ -2596,6 +2596,11 @@ ZONE_MAP_INTERVAL = 0.25
 zone_map_open = LatestValue()   # True while the Hunt Zone window is open
 zone_map_data = LatestValue()   # {"char":(x,y), "center":(x,y)|None, "actors":[(x,y,kind)]}
 wanted_types = set()  # NPC template ids the hunt zone goes for (empty = any); shared with the walker
+# FOLLOW: hunt within a radius of another character that moves around. The zone
+# centre tracks this character's live memory position (shared with the walker).
+follow_anchor = LatestValue()       # creature id of the character to hunt near, or None
+follow_anchor_name = LatestValue()  # its name, for the window and messages
+follow_map_open = LatestValue()     # True while the Follow window is open (shares the zone map loop)
 # Keys (action-bar slots you configure in game) to select the nearest target
 # and to attack it, when the walker gets right next to a wanted monster. Stored
 # as typed ("1", "q", "F1"); turned into virtual-key codes when the walk starts.
@@ -2803,6 +2808,56 @@ def hunt_zone(radius):
                            "Press it again to stop.")
 
 
+def nearby_players():
+    """[(distance, name, cid)] for other player characters around you, nearest
+    first, names resolved from memory. [] if no reader / none in range."""
+    reader = _game_reader()
+    if reader is None:
+        return []
+    out = []
+    try:
+        for dist, info in reader.players_near():
+            cid = info.get("cid")
+            if cid in (None, -1, 0):
+                continue
+            name = reader.name_for_cid(cid) or f"cid {cid & 0xFFFFFFFF}"
+            out.append((dist, name, cid & 0xFFFFFFFF))
+    except Exception:
+        return []
+    return out
+
+
+def hunt_follow(radius):
+    """FOLLOW: hunt within `radius` world units of the chosen character, the
+    zone sliding along as they move. Toggles a walk already on off."""
+    if geowalk_on.is_set():
+        geowalk_on.clear()
+        geowalk_zone_center.set(None)
+        print("FOLLOW: off.")
+        return
+    cid = follow_anchor.get()
+    if not cid:
+        print("FOLLOW: pick a character to hunt near first.")
+        return
+    try:
+        radius = float(radius)
+    except (TypeError, ValueError):
+        print("FOLLOW: type a radius in world units first (e.g. 800).")
+        return
+    if radius < 100:
+        print("FOLLOW: radius too small - use at least 100.")
+        return
+    game = game_hwnd()
+    if game not in game_windows():
+        print("FOLLOW: click into the game first.")
+        return
+    zone_radius_value.set(radius)
+    geowalk_zone_radius.set(radius)
+    who = follow_anchor_name.get() or f"cid {cid}"
+    _start_geowalk("follow", f"FOLLOW: on - hunting within {radius:.0f} units of {who}. "
+                             "Press it again to stop.")
+
+
 def record_path_toggle(name=""):
     """RECORD PATH: start sampling the character's position as you walk (a
     breadcrumb trail), or stop and save it under `name` (auto-named if blank)."""
@@ -2878,8 +2933,9 @@ def geowalk_loop(stop_event):
         patrolling = geowalk_mode.get() == "patrol"
         path_mode = geowalk_mode.get() == "path"
         zone_mode = geowalk_mode.get() == "zone"
+        follow_mode = geowalk_mode.get() == "follow"
         label = ("WALK PATH" if path_mode else "PATROL" if patrolling
-                 else "HUNT ZONE" if zone_mode else "AUTO WALK")
+                 else "FOLLOW" if follow_mode else "HUNT ZONE" if zone_mode else "AUTO WALK")
         vitals = LatestValue()
 
         def note(text, label=label):  # print, and publish as the live status line
@@ -2909,9 +2965,10 @@ def geowalk_loop(stop_event):
             folder=GEOWALK_FOLDER, typing_lock=_typing_lock,
             stops=[(s["x"], s["y"], s.get("z")) for s in walk_spots.get() if s] if patrolling else None,
             path=geowalk_path.get() if path_mode else None,
-            zone_radius=geowalk_zone_radius.get() if zone_mode else None,
+            zone_radius=geowalk_zone_radius.get() if (zone_mode or follow_mode) else None,
+            anchor_cid=follow_anchor.get() if follow_mode else None,
             wanted_types=wanted_types,
-            wasd=zone_mode or patrolling or (path_mode and wasd_steer.is_set()),  # zone & patrol always WASD
+            wasd=zone_mode or follow_mode or patrolling or (path_mode and wasd_steer.is_set()),  # zone/follow/patrol always WASD
             fight_pause=pause_for_fights.is_set(), fighting=lambda: bool(current_target.get()),
             loop=patrolling or path_mode, vitals=vitals.get, record=not path_mode, see=not path_mode,
             target_key=spam_key_vk(hunt_target_key.get() or ""),
@@ -4518,7 +4575,7 @@ def zone_map_loop(stop_event):
     monsters from the front game's memory, for the window's top-down map."""
     while not stop_event.is_set():
         try:
-            if not zone_map_open.get():
+            if not (zone_map_open.get() or follow_map_open.get()):
                 zone_map_data.set(None)
             else:
                 reader = _game_reader()
@@ -4534,8 +4591,21 @@ def zone_map_loop(stop_event):
                             continue
                         kind = "wanted" if (want and info.get("type") in want) else "npc"
                         actors.append((float(pos[0]), float(pos[1]), kind))
+                    # Follow: the live position of the character we hunt near, so
+                    # the window can centre its map on them before Start too.
+                    anchor = None
+                    acid = follow_anchor.get()
+                    if acid is not None:
+                        try:
+                            hit = next((i for _, i in reader.players_near()
+                                        if (i.get("cid") or 0) & 0xFFFFFFFF == acid), None)
+                            if hit and hit.get("pos"):
+                                anchor = (float(hit["pos"][0]), float(hit["pos"][1]))
+                        except Exception:
+                            anchor = None
                     zone_map_data.set({"char": (float(loc[0]), float(loc[1])),
-                                       "center": geowalk_zone_center.get(), "actors": actors})
+                                       "center": geowalk_zone_center.get(),
+                                       "anchor": anchor, "actors": actors})
         except Exception:
             pass
         stop_event.wait(ZONE_MAP_INTERVAL)
@@ -4698,6 +4768,228 @@ class ZoneWindow:
 
     def close(self):
         zone_map_open.set(False)
+        self.window.destroy()
+        self._on_close()
+
+
+class FollowWindow:
+    """FOLLOW window: hunt within a radius of another character that moves
+    around. Pick a nearby character, set a radius, Start - the zone slides along
+    with them (their live memory position), so your char keeps killing near them."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Follow")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("zone", OVERLAY_SCALE))
+        self._names = []  # [(name, cid)] currently listed
+        follow_map_open.set(True)
+        self._build()
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        self._refresh()
+        self._draw_map()
+
+    def _build(self):
+        o, top = self._o, self.window
+        o._header(top, "Follow", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        tk.Label(body, text="Hunt within a radius of another character, wherever they go.",
+                 bg=o.BG, fg=o.LABEL, font=o._font(9), wraplength=o._px(280),
+                 justify="left").pack(anchor="w")
+        # Nearby characters to follow.
+        tk.Label(body, text="Nearby characters", bg=o.BG, fg=o.GOLD, font=o._font(9)).pack(
+            anchor="w", pady=(o._px(6), o._px(2)))
+        self._list = tk.Listbox(body, height=5, bg=o.FIELD, fg=o.TEXT, font=o._font(9),
+                                relief="flat", highlightthickness=1, selectmode="browse",
+                                highlightbackground=o.FIELD_BORDER, selectbackground=o.GOLD,
+                                selectforeground=o.BG, activestyle="none", exportselection=False)
+        self._list.pack(fill="x")
+        self._list.bind("<<ListboxSelect>>", self._pick)
+        o._button(body, "Refresh list", self._reload_list).pack(anchor="w", pady=(o._px(3), 0))
+        self._chosen = tk.Label(body, text="No character chosen", bg=o.BG, fg=o.DIM,
+                                font=o._font(8), wraplength=o._px(280), justify="left")
+        self._chosen.pack(anchor="w", pady=(o._px(3), 0))
+        # Radius (shared with Hunt Zone).
+        row = tk.Frame(body, bg=o.BG)
+        row.pack(fill="x", pady=(o._px(6), 0))
+        tk.Label(row, text="Radius", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(
+            side="left", padx=(0, o._px(6)))
+        o._button(row, "−", lambda: self._bump(-100)).pack(side="left", padx=(0, o._px(3)))
+        self._radius = tk.Entry(row, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
+                                font=o._font(9), width=6, justify="center", highlightthickness=1,
+                                highlightbackground=o.FIELD_BORDER)
+        self._radius.insert(0, f"{zone_radius_value.get():.0f}")
+        self._radius.pack(side="left", padx=(0, o._px(3)))
+        o._button(row, "+", lambda: self._bump(100)).pack(side="left", padx=(0, o._px(6)))
+        tk.Label(row, text="units", bg=o.BG, fg=o.DIM, font=o._font(8)).pack(side="left")
+        # Live top-down map, centred on the chosen character.
+        s = o._px(240)
+        self._map = tk.Canvas(body, width=s, height=s, bg=o.FIELD, highlightthickness=1,
+                              highlightbackground=o.FIELD_BORDER, bd=0)
+        self._map.pack(pady=(o._px(8), 0))
+        self._count = tk.Label(body, text="", bg=o.BG, fg=o.GOLD, font=o._font(8))
+        self._count.pack(anchor="w", pady=(o._px(2), 0))
+        self._start_button = o._button(body, "Start", self._toggle)
+        self._start_button.pack(anchor="w", pady=(o._px(6), 0))
+        tk.Label(body, text="Go only for certain monsters: target one and Add it (leave empty for any).",
+                 bg=o.BG, fg=o.LABEL, font=o._font(8), wraplength=o._px(280),
+                 justify="left").pack(anchor="w", pady=(o._px(6), 0))
+        wrow = tk.Frame(body, bg=o.BG)
+        wrow.pack(fill="x", pady=(o._px(2), 0))
+        o._button(wrow, "Add target", lambda: add_wanted_type()).pack(side="left", padx=(0, o._px(6)))
+        o._button(wrow, "Clear", lambda: clear_wanted_types()).pack(side="left")
+        self._wanted = tk.Label(body, text="", bg=o.BG, fg=o.GOLD, font=o._font(8),
+                                wraplength=o._px(280), justify="left")
+        self._wanted.pack(anchor="w", pady=(o._px(2), 0))
+        self._status = tk.Label(body, text="", bg=o.BG, fg=o.DIM, font=o._font(8),
+                                wraplength=o._px(280), justify="left")
+        self._status.pack(anchor="w", pady=(o._px(4), 0))
+        buttons = tk.Frame(top, bg=o.BG, padx=o._px(12))
+        buttons.pack(fill="x", pady=(o._px(4), o._px(10)))
+        o._button(buttons, "Done", self.close).pack(fill="x")
+        self._reload_list()
+
+    def _reload_list(self, force=False):
+        """Repopulate the nearby-characters list from memory (keeping the chosen
+        one selected). Rebuilt only when the set of characters changes, so a
+        periodic refresh never fights your click."""
+        if not self.window.winfo_exists():
+            return
+        chosen = follow_anchor.get()
+        people = nearby_players()
+        names = [(nm, cid) for _d, nm, cid in people]
+        if not force and [c for _n, c in names] == [c for _n, c in self._names]:
+            return  # same characters listed - leave the rows (and selection) alone
+        self._names = names
+        self._list.delete(0, "end")
+        for dist, nm, cid in people:
+            self._list.insert("end", f"{nm}  ·  {dist:.0f}u")
+            if cid == chosen:
+                self._list.selection_clear(0, "end")
+                self._list.selection_set("end")
+        if not people:
+            self._list.insert("end", "(none in range - click into the game)")
+
+    def _pick(self, _e=None):
+        sel = self._list.curselection()
+        if not sel or sel[0] >= len(self._names):
+            return
+        name, cid = self._names[sel[0]]
+        follow_anchor.set(cid)
+        follow_anchor_name.set(name)
+        self._chosen.configure(text=f"Following: {name}", fg=self._o.GOLD)
+
+    def _toggle(self):
+        hunt_follow(self._radius.get())
+
+    def _bump(self, delta):
+        try:
+            value = float(self._radius.get())
+        except (TypeError, ValueError):
+            value = zone_radius_value.get() or 800.0
+        value = max(100.0, min(5000.0, round(value + delta)))
+        self._radius.delete(0, "end")
+        self._radius.insert(0, f"{value:.0f}")
+        zone_radius_value.set(value)
+
+    def _draw_map(self):
+        """Top-down map centred on the chosen character: the radius ring around
+        them, nearby monsters, and your own character - from world coordinates."""
+        if not self.window.winfo_exists():
+            return
+        o, cv = self._o, self._map
+        cv.delete("all")
+        s = int(cv["width"])
+        mid = s / 2
+        try:
+            radius = max(100.0, min(5000.0, float(self._radius.get())))
+        except (TypeError, ValueError):
+            radius = zone_radius_value.get() or 800.0
+        data = zone_map_data.get()
+        if not data:
+            cv.create_text(mid, mid, text="click into the game", fill=o.DIM, font=o._font(8))
+            self._count.configure(text="")
+            self.window.after(200, self._draw_map)
+            return
+        # Centre on the followed character (running zone centre, else live anchor,
+        # else your own position as a fallback).
+        center = data.get("center") or data.get("anchor") or data["char"]
+        have_anchor = (data.get("center") or data.get("anchor")) is not None
+        ppu = (mid - o._px(8)) / (radius * 1.35)
+
+        def topx(wx, wy):
+            return mid + (wx - center[0]) * ppu, mid - (wy - center[1]) * ppu
+
+        rr = radius * ppu
+        cv.create_oval(mid - rr / 2, mid - rr / 2, mid + rr / 2, mid + rr / 2,
+                       outline=o.FIELD_BORDER)
+        cv.create_oval(mid - rr, mid - rr, mid + rr, mid + rr, outline=o.GOLD, width=2)
+        inzone = 0
+        for ax, ay, kind in data["actors"]:
+            x, y = topx(ax, ay)
+            if not (0 <= x <= s and 0 <= y <= s):
+                continue
+            within = math.dist((ax, ay), center) <= radius
+            inzone += within and kind == "wanted" if wanted_types else within
+            col = o.GOLD if kind == "wanted" else (o.TEXT if within else o.DIM)
+            r2 = 3 if kind == "wanted" else 2
+            cv.create_oval(x - r2, y - r2, x + r2, y + r2, fill=col, outline="")
+        # The followed character at the centre (a gold diamond), and you (green).
+        if have_anchor:
+            cx, cy = topx(*center)
+            cv.create_polygon(cx, cy - 6, cx + 6, cy, cx, cy + 6, cx - 6, cy,
+                              fill=o.GOLD, outline=o.BG)
+        yx, yy = topx(*data["char"])
+        cv.create_line(yx - 5, yy + 5, yx, yy - 6, yx + 5, yy + 5, yx, yy + 2,
+                       fill=o.GREEN, width=2)
+        cv.create_text(o._px(5), s - o._px(4), anchor="sw", text=f"{radius:.0f}u",
+                       fill=o.LABEL, font=o._font(8))
+        what = "wanted monsters" if wanted_types else "monsters"
+        self._count.configure(
+            text=(f"{inzone} {what} near them" if have_anchor
+                  else "pick a character to follow"))
+        self.window.after(200, self._draw_map)
+
+    def _refresh(self):
+        if not self.window.winfo_exists():
+            return
+        th = self._o
+        on = geowalk_on.is_set() and geowalk_mode.get() == "follow"
+        self._start_button.configure(text="Stop" if on else "Start",
+                                     fg=th.GOLD if on else th.BUTTON_TEXT)
+        who = follow_anchor_name.get()
+        if who:
+            self._chosen.configure(text=f"Following: {who}", fg=th.GOLD)
+        self._wanted.configure(text=(f"wanted monster types: {sorted(wanted_types)}"
+                                     if wanted_types else "wanted: any monster"))
+        if on and geowalk_zone_radius.get():
+            self._status.configure(text=f"hunting within {geowalk_zone_radius.get():.0f} units of {who or 'them'}")
+        elif who:
+            self._status.configure(text="set a radius, then Start")
+        else:
+            self._status.configure(text="pick a nearby character, set a radius, then Start")
+        self._reload_list()
+        self.window.after(800, self._refresh)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        follow_map_open.set(False)
         self.window.destroy()
         self._on_close()
 
@@ -7493,6 +7785,7 @@ class Overlay:
         self._geowalk_button = tile("Auto Walk", "\uE805", auto_walk)
         self._patrol_button = tile("Patrol", "\uE8EE", patrol)
         tile("Zone", "\uE707", self.open_zone)
+        tile("Follow", "\uE77B", self.open_follow)
         self._ai_button = tile("AI", "\uE99A", self.open_ai)
         self._walk_button = tile("2 spots", "\uE8AB", autowalk, show=SHOW_TWO_SPOTS)
         self._roam_button = tile("Auto-roam", "\uE909", auto_roam, show=SHOW_AUTO_ROAM)
@@ -7655,6 +7948,16 @@ class Overlay:
     def _zone_closed(self):
         self._zone_window = None
 
+    def open_follow(self):
+        """FOLLOW button: hunt within a radius of another character that moves."""
+        if getattr(self, "_follow_window", None):
+            self._follow_window.lift()
+        else:
+            self._follow_window = FollowWindow(self, on_close=self._follow_closed)
+
+    def _follow_closed(self):
+        self._follow_window = None
+
     def open_watch(self):
         """WATCH button: a list of players (by cid) to be warned about near you."""
         if getattr(self, "_watch_window", None):
@@ -7768,7 +8071,7 @@ class Overlay:
                        self._spam_editor, self._mirror_editor, self._phone_window,
                        getattr(self, "_routes_window", None), getattr(self, "_actions_window", None),
                        getattr(self, "_zone_window", None), getattr(self, "_watch_window", None),
-                       getattr(self, "_ai_window", None)):
+                       getattr(self, "_follow_window", None), getattr(self, "_ai_window", None)):
             if window:
                 rects.append(window.rect())
         overlay_rects.set(rects)

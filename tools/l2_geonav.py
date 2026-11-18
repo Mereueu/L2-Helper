@@ -89,6 +89,9 @@ AUTO_HUNT_VK = 0x5A  # Z: the game's Auto Hunt on/off
 # stays selected: Esc it right after Z, and again (at most this often) if a
 # target shows up while walking back.
 ZONE_ESC_EVERY = 1.0
+# Follow mode: the hunt zone's centre tracks another character (read live from
+# memory) instead of standing still, so your character hunts wherever they go.
+ANCHOR_REFRESH = 0.35  # seconds between reads of the followed character's position
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
 HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
 ATTACK_RANGE = 100  # world units: this close to a wanted monster, select and attack it
@@ -839,7 +842,8 @@ class GeoWalker:
                  folder=None, goal=None, typing_lock=None, stops=None, loop=False, path=None,
                  wasd=False, fight_pause=False, fighting=None, zone_center=None, zone_radius=None,
                  wanted_types=None, vitals=lambda: None, show_tip=lambda xy: None, dot=None,
-                 record=False, see=False, target_key=None, attack_key=None, attack_range=None):
+                 record=False, see=False, target_key=None, attack_key=None, attack_range=None,
+                 anchor_cid=None):
         self.game, self.stop, self.busy = game, stop, busy
         self.record = record  # keep pictures + what we knew, for teaching l2_seeing
         self.rec = None
@@ -895,6 +899,16 @@ class GeoWalker:
         self.zone_mode = zone_radius is not None
         self.zone_center = tuple(zone_center[:2]) if zone_center else None
         self.zone_radius = zone_radius
+        # Follow mode: the zone's centre tracks another character (anchor_cid),
+        # read live from memory, so the whole hunt moves with them. All the zone
+        # machinery below (return-to-zone, wanted monsters, roam) is reused.
+        self.anchor_cid = (anchor_cid & 0xFFFFFFFF) if anchor_cid else None
+        self.anchor_mode = self.anchor_cid is not None
+        if self.anchor_mode:
+            self.zone_mode = True
+        self._anchor_t = 0.0        # when the anchor's position was last read
+        self._anchor_seen = False   # have we ever located the anchor
+        self._anchor_lost = False   # currently can't find the anchor in range
         self.returning = False      # out of the zone: walking back, fights ignored
         self._hunt_off = False      # we turned Auto Hunt off (Z) to walk back; turn it on again
         self._return_esc_t = 0.0    # when we last pressed Esc while walking back
@@ -1082,6 +1096,36 @@ class GeoWalker:
             if now - self._reengage_t >= REENGAGE_EVERY:
                 self._reengage_t = now
                 self._press_vk(self.attack_key)
+
+    def _refresh_anchor(self):
+        """Follow mode: move the hunt zone's centre onto the character we're
+        anchored to, read live from memory (nearest matching creature id). Keeps
+        the last known centre while the anchor is out of our client's range."""
+        if not self.anchor_mode or self.reader is None:
+            return
+        now = time.monotonic()
+        if now - self._anchor_t < ANCHOR_REFRESH:
+            return
+        self._anchor_t = now
+        try:
+            players = self.reader.players_near()
+        except Exception:
+            return
+        hit = next((info for _, info in players
+                    if ((info.get("cid") or 0) & 0xFFFFFFFF) == self.anchor_cid), None)
+        if hit and hit.get("pos"):
+            self.zone_center = (float(hit["pos"][0]), float(hit["pos"][1]))
+            self._anchor_seen = True
+            if self._anchor_lost:
+                self._anchor_lost = False
+                self.note("found the character again - following")
+            try:
+                r.geowalk_zone_center.set(self.zone_center)  # for the Follow map
+            except Exception:
+                pass
+        elif self._anchor_seen and not self._anchor_lost:
+            self._anchor_lost = True
+            self.note("can't see the character (out of range) - holding the last spot")
 
     def _zone_distance(self, pos=None):
         """How far we are from the hunt zone's centre (memory position unless
@@ -1515,13 +1559,18 @@ class GeoWalker:
         jumps = []  # far-off /loc readings (spot, time) waiting to be confirmed
         good_t = last_loc_t  # when the last believed /loc was read
         self.note(f"start at {loc} (region {G.region_of(*loc[:2])})")
+        if self.anchor_mode:
+            self._anchor_t = 0.0
+            self._refresh_anchor()  # centre on the followed character straight away
         if self.zone_mode and self.zone_center is None:
             self.zone_center = (float(loc[0]), float(loc[1]))
             try:
-                r.geowalk_zone_center.set(self.zone_center)  # for the Hunt Zone map
+                r.geowalk_zone_center.set(self.zone_center)  # for the Hunt Zone / Follow map
             except Exception:
                 pass
-        if self.zone_mode:
+        if self.anchor_mode:
+            self.note(f"follow: hunting within {self.zone_radius:.0f} units of the chosen character")
+        elif self.zone_mode:
             self.note(f"hunt zone: roaming within {self.zone_radius:.0f} units of "
                       f"{self.zone_center[0]:.0f},{self.zone_center[1]:.0f}")
         self.camera = self.read_compass()
@@ -1718,6 +1767,9 @@ class GeoWalker:
                     mloc = None
                 if mloc is not None:
                     pos[0], pos[1], z = float(mloc[0]), float(mloc[1]), float(mloc[2])
+            # Follow: slide the zone's centre onto the character we're anchored to.
+            if self.anchor_mode:
+                self._refresh_anchor()
             # Hunt zone: dragged more than ZONE_OUT_MARGIN past its edge, Auto
             # Hunt goes off (Z) and we walk back toward the centre, ignoring
             # fights; inside the zone again, Auto Hunt goes back on (Z).
