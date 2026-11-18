@@ -2601,6 +2601,8 @@ wanted_types = set()  # NPC template ids the hunt zone goes for (empty = any); s
 follow_anchor = LatestValue()       # creature id of the character to hunt near, or None
 follow_anchor_name = LatestValue()  # its name, for the window and messages
 follow_map_open = LatestValue()     # True while the Follow window is open (shares the zone map loop)
+follow_players = LatestValue()      # [(distance, name, cid)] nearby, built in the background map loop
+#                                     (never read from memory in the Tk thread - that froze the helper)
 # Keys (action-bar slots you configure in game) to select the nearest target
 # and to attack it, when the walker gets right next to a wanted monster. Stored
 # as typed ("1", "q", "F1"); turned into virtual-key codes when the walk starts.
@@ -4591,18 +4593,28 @@ def zone_map_loop(stop_event):
                             continue
                         kind = "wanted" if (want and info.get("type") in want) else "npc"
                         actors.append((float(pos[0]), float(pos[1]), kind))
-                    # Follow: the live position of the character we hunt near, so
-                    # the window can centre its map on them before Start too.
+                    # Follow: the live list of nearby characters (for the window's
+                    # pick list) and the live position of the one we hunt near -
+                    # built here in the background thread from a single scan, never
+                    # in the Tk GUI thread, where a heavy memory scan froze the
+                    # whole helper the moment the Follow window opened.
                     anchor = None
-                    acid = follow_anchor.get()
-                    if acid is not None:
+                    if follow_map_open.get():
+                        acid = follow_anchor.get()
+                        people = []
                         try:
-                            hit = next((i for _, i in reader.players_near()
-                                        if (i.get("cid") or 0) & 0xFFFFFFFF == acid), None)
-                            if hit and hit.get("pos"):
-                                anchor = (float(hit["pos"][0]), float(hit["pos"][1]))
+                            for dist, info in reader.players_near():
+                                cid = info.get("cid")
+                                if cid in (None, -1, 0):
+                                    continue
+                                c32 = cid & 0xFFFFFFFF
+                                name = reader.name_for_cid(cid) or f"cid {c32}"
+                                people.append((dist, name, c32))
+                                if acid is not None and c32 == acid and info.get("pos"):
+                                    anchor = (float(info["pos"][0]), float(info["pos"][1]))
                         except Exception:
-                            anchor = None
+                            people = []
+                        follow_players.set(people)
                     zone_map_data.set({"char": (float(loc[0]), float(loc[1])),
                                        "center": geowalk_zone_center.get(),
                                        "anchor": anchor, "actors": actors})
@@ -4866,7 +4878,7 @@ class FollowWindow:
         if not self.window.winfo_exists():
             return
         chosen = follow_anchor.get()
-        people = nearby_players()
+        people = follow_players.get() or []  # built in the background map loop, not here
         names = [(nm, cid) for _d, nm, cid in people]
         if not force and [c for _n, c in names] == [c for _n, c in self._names]:
             return  # same characters listed - leave the rows (and selection) alone
