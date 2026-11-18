@@ -94,6 +94,8 @@ ZONE_ESC_EVERY = 1.0
 ANCHOR_REFRESH = 0.35  # seconds between reads of the followed character's position
 HUNT_DETOUR = 700  # world units: on a path, divert to a wanted monster this near, then resume
 HUNT_CHECK = 0.6   # seconds between scans for wanted monsters while walking a path
+MAX_HUNT_DZ = 800  # world units: ignore a wanted monster this far above/below us - another floor
+# or cliff Auto Hunt can't reach (L2J's autoplay uses the same 800)
 ATTACK_RANGE = 100  # world units: this close to a wanted monster, select and attack it
 TARGET_TRIES = 3    # presses of the target key to land on a wanted monster (cycling the nearest few)
 TARGET_SETTLE = 0.12  # seconds after the target key before memory shows the new selection
@@ -1520,16 +1522,40 @@ class GeoWalker:
         a = math.degrees(math.atan2(-(p[1] - pos[1]), p[0] - pos[0])) % 360
         return S._free_along(self.geo, pos[0], pos[1], z, a, int(d) + S.RAY_STEP, entry=False) >= d - 16
 
-    def _wanted_near(self, pos):
-        """Position of the nearest wanted monster within HUNT_DETOUR of pos, or
-        None (used to divert off a path to a monster, then carry on)."""
+    def _pick_wanted(self, near, pos, z):
+        """From nearby wanted monsters (nearest first, as `nearby` gives them),
+        choose which to head for. Skip any more than MAX_HUNT_DZ above or below
+        us - a mob on another floor or atop a cliff that Auto Hunt can't reach.
+        Of those on our level, prefer the nearest that's also reachable in a
+        straight walkable line (geodata + learned obstacles, via _clear_to); if
+        none is straight-line clear, take the nearest on our level anyway and
+        let the route planner steer round the walls. Returns (dist, info) or
+        None when every nearby wanted mob is on another level."""
+        level = []
+        for dist, info in near:
+            mp = info.get("pos")
+            if z is not None and mp is not None and len(mp) > 2 and mp[2] is not None \
+                    and abs(float(mp[2]) - z) > MAX_HUNT_DZ:
+                continue
+            level.append((dist, info, mp))
+        if not level:
+            return None
+        for dist, info, mp in level:
+            if mp is None or self._clear_to(pos, z, mp):
+                return (dist, info)
+        return (level[0][0], level[0][1])
+
+    def _wanted_near(self, pos, z):
+        """Position of the nearest reachable wanted monster within HUNT_DETOUR
+        of pos, or None (used to divert off a path to a monster, then carry on)."""
         if not (self.wanted_types and self.reader is not None):
             return None
         try:
             near = self.reader.nearby(origin=tuple(pos[:2]), radius=HUNT_DETOUR, types=self.wanted_types)
         except Exception:
             return None
-        return tuple(near[0][1]["pos"][:2]) if near else None
+        pick = self._pick_wanted(near, pos, z)
+        return tuple(pick[1]["pos"][:2]) if pick else None
 
     def _start_here(self):
         """Read /loc until it works. Returns (x, y, z), or None if there's no
@@ -1801,7 +1827,7 @@ class GeoWalker:
             if (self.path_mode and self.wanted_types and self.reader is not None
                     and now - self._wanted_t > HUNT_CHECK):
                 self._wanted_t = now
-                mob = self._wanted_near(pos)
+                mob = self._wanted_near(pos, z)
                 if mob:
                     self._diverting, self._divert_goal = True, mob
                     goal, path = mob, [tuple(mob)]
@@ -1845,10 +1871,11 @@ class GeoWalker:
                                                       radius=self.zone_radius, types=self.wanted_types)
                         except Exception:
                             near = []
-                        if near:
-                            goal = tuple(near[0][1]["pos"][:2])
-                            self.note(f"heading to a wanted monster (type {near[0][1]['type']}) "
-                                      f"{near[0][0]:.0f} units off")
+                        pick = self._pick_wanted(near, pos, z)
+                        if pick:
+                            goal = tuple(pick[1]["pos"][:2])
+                            self.note(f"heading to a wanted monster (type {pick[1]['type']}) "
+                                      f"{pick[0]:.0f} units off")
                     if goal is None:
                         goal = self.geo.zone_goal(self.zone_center, self.zone_radius, pos, z, visited)
                 else:
