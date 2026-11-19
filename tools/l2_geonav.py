@@ -98,7 +98,7 @@ TARGET_SETTLE = 0.12  # seconds after the target key before memory shows the new
 ATTACK_EVERY = 1.0  # seconds between attack attempts (don't spam the hotbar key)
 REENGAGE_EVERY = 1.5  # seconds between re-pressing attack during a fight (a buff/potion can interrupt it)
 ENGAGE_GRACE = 3.0  # seconds after selecting a target before a 0-HP read counts as dead (let HP load / the hit land)
-STUCK_SECS = 2.5   # seconds not moving toward the goal on a path/WASD walk before we unstick
+STUCK_SECS = 1.6   # seconds making no headway toward the steering target before we unstick
 STUCK_MOVE = 24    # world units of movement that counts as "still going" (resets the stuck timer)
 TRAIL_CLEARANCE = 8  # cells (128 units) a generated trail keeps from walls (wider than a plain path)
 CLEARANCE = 7  # cells (112 units): keep this far from trees, walls and drops where possible (height jumps count as walls)
@@ -115,7 +115,7 @@ SENSE_WAIT = 2.0  # seconds held up by it: our position may be off - read /loc
 STEP_OUT = 56  # world units out of a cell open only some ways, before the path (more than SENSE_STOP)
 REPLAN_EVERY = 1.5  # seconds at least between new paths for the next point being out of sight
 # Blocked by something the geodata doesn't have (/loc unchanged while walking):
-BLOCK_AHEAD, BLOCK_RADIUS = 56, 32  # world units: the obstacle marked this far ahead, this big
+BLOCK_AHEAD, BLOCK_RADIUS = 56, 48  # world units: the obstacle marked this far ahead, this big
 BACK_OFF = 0.4  # seconds of S after bumping
 # Obstacles learned that way, kept for the next walks (next to the geodata folder).
 LEARNED_PATH = os.path.join(os.path.dirname(G.GEO_DIR), "learned_obstacles.json")
@@ -889,6 +889,9 @@ class GeoWalker:
         self._stuck_pos = None      # where we last made real headway (to notice being pinned)
         self._stuck_t = 0.0         # when that was
         self._stuck_tries = 0       # unstick attempts in a row (each backs off a little further)
+        self._stuck_best = 0.0      # closest we've come to the steering target since the anchor
+        self._stuck_target = None   # that target - the timer resets when it changes (a waypoint advanced)
+        self._was_free = False      # could we move last tick (so a fight ending doesn't look like a stall)
         self.typing_lock = typing_lock
         self.held = set()
         self.camera = None  # map degrees we're moving (cam0 + the held combo's offset); None until calibrated
@@ -1652,22 +1655,33 @@ class GeoWalker:
             if (self.path_mode or self.zone_mode) and self.wanted_types and self.attack_key \
                     and not self.returning:
                 self._engage_wanted(pos)
-            # Stuck on a path/WASD walk: pinned against something and not moving
-            # toward the goal (the wall sensor stopped us but there's no way on
-            # along the trail). Back off and shuffle clear, then re-aim.
+            # Stuck on a path/WASD walk: pinned against something (a tree, rock
+            # or statue the geodata lacks, a wall) and making no HEADWAY toward
+            # where we're steering - even while scraping sideways along it. The
+            # timer resets only on real progress toward the target, not on any
+            # movement, so sliding along an obstacle no longer hides the stall.
             if (self.path_mode or self.wasd) and goal is not None and self._can_move():
-                if self._stuck_pos is None or math.dist(pos, self._stuck_pos) > STUCK_MOVE:
+                tgt = tuple(path[0]) if path else tuple(goal)
+                d = math.dist(pos, tgt)
+                if (self._stuck_pos is None or not self._was_free
+                        or tgt != self._stuck_target
+                        or d < self._stuck_best - STUCK_MOVE):
                     self._stuck_pos, self._stuck_t, self._stuck_tries = list(pos), now, 0
+                    self._stuck_target, self._stuck_best = tgt, d
                 elif now - self._stuck_t > STUCK_SECS:
-                    # Wedged: remember what's right ahead as an obstacle, shuffle
-                    # clear and turn toward the roomiest way out, then plan a
-                    # fresh route round the block (so we don't re-approach it).
+                    # Pinned: mark what's right ahead (the way we're pushing) as
+                    # an obstacle so the planner and the sensor both avoid it
+                    # from now on, shuffle clear toward the roomiest way out,
+                    # then plan a fresh route round it (not back into it).
                     if z is not None and self._geo_here:
                         self.bumped_into(pos, z)
                     self._unstick(pos, z)
                     path = None
-                    self._stuck_pos, self._stuck_t = list(pos), now
+                    self._stuck_pos = None  # re-anchor next tick
                     continue
+                self._was_free = True
+            else:
+                self._was_free = False
             # Walking on a guess for too long (/loc not read, or not believed).
             if "W" in self.held and now - good_t > LOC_LOST:
                 if not reread(f"no /loc for {now - good_t:.0f} s"):
