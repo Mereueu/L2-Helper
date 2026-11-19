@@ -9081,11 +9081,21 @@ def phone_loop(stop_event):
                 phone_shots[front] = (time.time(), frame)
                 publish_phone_frame(front, frame)
             else:
-                # The game in use is in the background: stream its preview.
-                tile = next((t for t in tiles if t[0] == game_hwnd()), None)
-                if tile:
-                    frame = encode_jpeg(*capture_region(*tile[1:]), quality=PHONE_JPEG_QUALITY)
-                    publish_phone_frame(tile[0], frame)
+                # The game in use is in the background: grab it straight from
+                # Windows with PrintWindow (works while it's behind others, so
+                # no MultiView need be open). Fall back to a MultiView preview
+                # tile only if that fails (e.g. the game is minimized).
+                hwnd = game_hwnd()
+                captured = window_picture(hwnd) if hwnd in game_windows() else None
+                if captured is not None:
+                    frame = encode_jpeg(*captured, quality=PHONE_JPEG_QUALITY)
+                    phone_shots[hwnd] = (time.time(), frame)
+                    publish_phone_frame(hwnd, frame)
+                else:
+                    tile = next((t for t in tiles if t[0] == game_hwnd()), None)
+                    if tile:
+                        frame = encode_jpeg(*capture_region(*tile[1:]), quality=PHONE_JPEG_QUALITY)
+                        publish_phone_frame(tile[0], frame)
         except Exception as e:  # never let one bad picture stop the phone
             print(f"PHONE: picture failed: {e}")
         if started >= next_previews:
@@ -9321,6 +9331,12 @@ class _VideoSource:
                     self.close()  # display change, lost device...: open it again next time
                     return None
             return self._from_bgra(capture_scaled(x, y, w, h, width, height), width, height)
+        # In the background: ask Windows for the window itself (PrintWindow -
+        # works while it's behind other windows, so no MultiView need be open).
+        captured = window_picture(hwnd)
+        if captured is not None:
+            return self._from_bgra(captured, width, height)
+        # Minimized (no live surface to grab): a MultiView preview tile if open.
         tile = next((t for t in (multibar_tiles.get() or []) if t[0] == hwnd), None)
         if tile:
             return self._from_bgra(capture_region(*tile[1:]), width, height)
