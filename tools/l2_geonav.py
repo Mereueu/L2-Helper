@@ -843,6 +843,7 @@ class GeoWalker:
         self._calib_i = 0         # which combo we're trying while calibrating cam0
         self._calib_t = 0.0       # when we last switched calibration combo
         self._wasd_pos0 = None    # where the current combo started (to measure its real heading)
+        self._blend_acc = 0.0     # duty-cycle accumulator for blending two combos (in-between bearings)
         # Pause while a monster is being fought (Auto Hunt has a target), then
         # carry on along the path. fighting(): a fallback "in a fight" check
         # (e.g. the OCR'd target name) for when the memory reader isn't up.
@@ -1870,17 +1871,34 @@ class GeoWalker:
                             else (self.cam0 + 0.4 * M.angle_diff(obs, self.cam0)) % 360
                     self._wasd_pos0, self._wasd_t0 = list(pos), now
             # Before cam0 is known: cycle combos until one actually moves us
-            # (calibration, even if some ways are blocked). After: pick the
-            # combo whose direction is nearest the way to the waypoint.
+            # (calibration, even if some ways are blocked). After: blend the two
+            # 45-degree combos that bracket the wanted bearing, so a heading
+            # between the eight WASD directions comes out as a steady straight
+            # line rather than the zigzag a single nearest combo gives.
             if self.cam0 is None:
                 if now - self._calib_t > 0.8:
                     self._calib_i = (self._calib_i + 1) % len(WASD_COMBOS)
                     self._calib_t = now
                 off, combo = WASD_COMBOS[self._calib_i]
             else:
-                off, combo = min(WASD_COMBOS,
-                                 key=lambda c: abs(M.angle_diff(c[0], M.angle_diff(want, self.cam0))))
-                self.camera = (self.cam0 + off) % 360  # the way we're really moving (for the sensor)
+                # Where the bearing sits between the two combos i0 (below) and
+                # i1 (above), as a fraction 0..1. The two are adjacent on the
+                # circle, so they share one key (held right through) and differ
+                # by one, which we toggle. We spend a frac share of the ticks on
+                # i1 and the rest on i0, error-diffused so the toggled ticks are
+                # spread evenly - the time-average heading lands on the bearing.
+                rel = M.angle_diff(want, self.cam0) % 360
+                idx = rel / 45.0
+                i0 = int(idx) % len(WASD_COMBOS)
+                i1 = (i0 + 1) % len(WASD_COMBOS)
+                frac = idx - int(idx)
+                self._blend_acc += frac
+                if self._blend_acc >= 1.0:
+                    self._blend_acc -= 1.0
+                    off, combo = WASD_COMBOS[i1]
+                else:
+                    off, combo = WASD_COMBOS[i0]
+                self.camera = (self.cam0 + off) % 360  # the way we're really moving this tick (for the sensor)
             keys = set(combo)
             for k in ("W", "A", "S", "D"):
                 if (k in keys) != (k in self.held):
