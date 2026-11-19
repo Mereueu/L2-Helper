@@ -1822,7 +1822,18 @@ class GeoWalker:
                 a = math.degrees(math.atan2(-(p[1] - pos[1]), p[0] - pos[0])) % 360
                 return S._free_along(self.geo, pos[0], pos[1], z, a, int(d) + S.RAY_STEP, entry=False) >= d - 16
 
-            while len(path) > 1 and math.dist(pos, path[0]) < LOOK_AHEAD and in_sight(path[1]):
+            # Advance the target point. Drop path[0] whenever the next point is
+            # reachable in a straight walkable line (in_sight) and EITHER we're
+            # already within LOOK_AHEAD of path[0] (the usual look-ahead) OR
+            # we've drifted PAST it - we're now closer to path[1] than path[0]
+            # is. In that second case steering back to path[0] would be a
+            # backward hook (janky after a fight pulls us on, or a sideways
+            # drift); instead we head on to the next point from where we are, so
+            # the walk stays a straight line. The in_sight guard keeps this from
+            # cutting a corner the path went round a wall for.
+            while len(path) > 1 and in_sight(path[1]) and (
+                    math.dist(pos, path[0]) < LOOK_AHEAD
+                    or math.dist(pos, path[1]) < math.dist(path[0], path[1])):
                 path.pop(0)
             # Off the path (a wall or a drop between us and it): plan a new one
             # from here over the geodata. On a trail too, wherever there's
