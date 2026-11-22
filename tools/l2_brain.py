@@ -148,6 +148,61 @@ def ensure_ready(model=MODEL, url=OLLAMA_URL, start_wait=60):
     return False
 
 
+SKILL_KINDS = ("attack", "debuff", "buff", "heal")
+
+
+def generate_skillbook(class_name, keys, model=MODEL, url=OLLAMA_URL, timeout=90):
+    """Ask gemma3 for a practical Lineage 2 Interlude hunting rotation for
+    `class_name`, laid out on `keys` (the hotkeys the character uses). Returns a
+    list of {key, name, kind, cooldown, mp_frac, needs_target, priority}, each
+    validated, or [] on failure. The hotkey->skill layout is gemma3's best
+    guess from the class; the player can edit the saved file to match their bar."""
+    keys = [str(k).lower() for k in keys]
+    system = (
+        "You are a Lineage 2 Interlude expert. Given a character CLASS and a list of HOTKEYS, produce a "
+        "practical solo-hunting skill rotation for that class using ONLY those hotkeys. For each skill give: "
+        "key (one of the hotkeys), name (the real Interlude skill name), kind (attack, debuff, buff or heal), "
+        "cooldown (seconds, realistic for Interlude), mp_frac (roughly what fraction of the MP bar 0..1 it "
+        "costs), needs_target (true for things cast on an enemy, false for self-buffs/heals), priority "
+        "(1 = cast first). Put the main damage skills first on the earliest keys and self-buffs on later keys. "
+        "Use at most as many skills as there are hotkeys, and never invent a hotkey not in the list. "
+        'Reply with ONLY JSON: {"skills":[{"key":"f1","name":"Wind Strike","kind":"attack","cooldown":3,'
+        '"mp_frac":0.03,"needs_target":true,"priority":1}]}'
+    )
+    user = f"CLASS: {class_name}\nHOTKEYS: {', '.join(keys)}"
+    try:
+        body = json.dumps({
+            "model": model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "stream": False, "format": "json", "options": {"temperature": 0.3, "num_predict": 600},
+        }).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            parsed = json.loads(json.loads(resp.read())["message"]["content"])
+    except Exception:
+        return []
+    out = []
+    for s in (parsed.get("skills") or []):
+        try:
+            key = str(s.get("key", "")).lower()
+            kind = str(s.get("kind", "")).lower()
+            if key not in keys or kind not in SKILL_KINDS:
+                continue
+            out.append({
+                "key": key,
+                "name": str(s.get("name", ""))[:40],
+                "kind": kind,
+                "cooldown": max(0.0, float(s.get("cooldown", 0) or 0)),
+                "mp_frac": min(1.0, max(0.0, float(s.get("mp_frac", 0) or 0))),
+                "needs_target": bool(s.get("needs_target", kind in ("attack", "debuff"))),
+                "priority": int(s.get("priority", 99) or 99),
+            })
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda s: s["priority"])
+    return out
+
+
 def warm_model(model=MODEL, url=OLLAMA_URL, keep="10m", timeout=300):
     """Load the model into Ollama and reset its idle timer, so the next decision
     is a warm ~4s call rather than a cold 15-40s load. Best-effort; returns True

@@ -2592,6 +2592,117 @@ zone_radius_value.set(800.0)
 geowalk_zone_center = LatestValue()  # (x, y) the running hunt zone is centred on, else None
 ai_center = LatestValue()  # (x, y) the gemma3 brain points AI HUNT at (a saved spot or where you stand)
 AI_DECIDE_SECONDS = 30  # how often the AI HUNT brain re-decides where to hunt
+
+# Skill rotation: a gemma3-written skill book (skills.json) the helper casts on
+# cooldown while a target is up. gemma3 "learns" the class's skills; the helper
+# presses them fast (rule-based), which gemma3 is too slow to do itself.
+SKILLBOOK_PATH = os.path.join(SCRIPT_DIR, "skills.json")
+rotation_on = threading.Event()  # set while "use skills while hunting" is on
+skillbook = LatestValue()        # [{key, name, kind, cooldown, mp_frac, needs_target, priority}]
+skillbook_class = LatestValue()  # the class the book was made for
+
+
+def load_skillbook():
+    try:
+        with open(SKILLBOOK_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            skillbook_class.set(data.get("class", ""))
+            return data.get("skills") or []
+        if isinstance(data, list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+skillbook.set(load_skillbook())
+
+
+def save_skillbook(class_name, skills):
+    skillbook.set(list(skills))
+    skillbook_class.set(class_name)
+    with open(SKILLBOOK_PATH, "w", encoding="utf-8") as f:
+        json.dump({"class": class_name, "skills": skills}, f, indent=1)
+
+
+def skill_rotation_loop(stop):
+    """While 'use skills' is on and a target is up, press the character's skills
+    from skills.json on their cooldowns (rule-based, fast). Attack/debuff skills
+    only fire with a target; buffs/heals fire on their own cooldown. Pressing a
+    skill that's still cooling down or out of MP is a harmless no-op in game."""
+    last = {}
+    while not stop.is_set():
+        if not rotation_on.wait(0.3):
+            continue
+        skills = skillbook.get() or []
+        game = game_hwnd()
+        if not skills or game not in game_windows():
+            time.sleep(0.3)
+            continue
+        reader = _game_reader()
+        try:
+            has_target = bool(reader and reader.has_target())
+        except Exception:
+            has_target = False
+        now = time.monotonic()
+        for s in skills:
+            key = (s.get("key") or "").lower()
+            kind = (s.get("kind") or "attack").lower()
+            if kind in ("attack", "debuff") and not has_target:
+                continue
+            if now - last.get(key, 0.0) < max(float(s.get("cooldown", 0) or 0), 1.0):
+                continue
+            vk = spam_key_vk(key)
+            if not vk:
+                continue
+            if overlay_input_open() or _typing_lock.locked():
+                break  # don't fight the helper's own typing / an open edit box
+            post_keys([(game, vk)])
+            last[key] = now
+            time.sleep(0.15)  # stagger casts
+        time.sleep(0.25)
+
+
+def toggle_skill_rotation():
+    """'Use skills while hunting' on/off."""
+    if rotation_on.is_set():
+        rotation_on.clear()
+        print("SKILLS: off.")
+    else:
+        if not (skillbook.get() or []):
+            print("SKILLS: no skills.json yet - press 'Learn skills (gemma3)' first.")
+            return
+        rotation_on.set()
+        print(f"SKILLS: on - casting {len(skillbook.get())} skills on cooldown while a target is up.")
+
+
+def learn_skills(class_name, keys, done=None):
+    """Ask gemma3 for a rotation for `class_name` on `keys` and save it to
+    skills.json. Runs the model call on its own thread; `done(skills)` is called
+    with the result (or [] on failure) for the UI to refresh."""
+    def work():
+        try:
+            sys.path.insert(0, os.path.join(SCRIPT_DIR, "tools"))
+            import l2_brain
+            skills = l2_brain.generate_skillbook(class_name, keys)
+        except Exception as e:
+            print(f"SKILLS: couldn't reach the model ({e}).")
+            skills = []
+        if skills:
+            save_skillbook(class_name, skills)
+            print(f"SKILLS: learned {len(skills)} skills for {class_name} -> skills.json")
+            for s in skills:
+                print(f"  {s['key']:3} {s['name']:22} {s['kind']:7} cd={s['cooldown']:.0f}s")
+        else:
+            print("SKILLS: the model returned nothing usable; is Ollama up with gemma3?")
+        if done is not None:
+            try:
+                done(skills)
+            except Exception:
+                pass
+
+    threading.Thread(target=work, name="learn-skills", daemon=True).start()
 # The Hunt Zone window's live top-down map: a loop fills it while the window is
 # open, the window draws the zone circle over it.
 ZONE_MAP_INTERVAL = 0.25
@@ -4786,6 +4897,21 @@ class ZoneWindow:
                  "of your saved SPOTS when an area empties out. Keep Ollama running with gemma3.",
                  bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(280),
                  justify="left").pack(anchor="w", pady=(o._px(2), 0))
+        # Skills: gemma3 learns the class's skills; the helper casts them on cooldown while a target is up.
+        srow = tk.Frame(body, bg=o.BG)
+        srow.pack(fill="x", pady=(o._px(8), 0))
+        tk.Label(srow, text="Class", bg=o.BG, fg=o.LABEL, font=o._font(9)).pack(side="left", padx=(0, o._px(6)))
+        self._class = tk.Entry(srow, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
+                               font=o._font(9), width=14, justify="center", highlightthickness=1,
+                               highlightbackground=o.FIELD_BORDER)
+        self._class.insert(0, skillbook_class.get() or "")
+        self._class.pack(side="left", padx=(0, o._px(6)))
+        o._button(srow, "Learn skills (gemma3)", self._learn_skills).pack(side="left")
+        self._skills_toggle = o._button(body, "Use skills while hunting", self._toggle_skills)
+        self._skills_toggle.pack(anchor="w", pady=(o._px(4), 0))
+        self._skills_status = tk.Label(body, text=self._skills_text(), bg=o.BG, fg=o.GOLD, font=o._font(8),
+                                       wraplength=o._px(280), justify="left")
+        self._skills_status.pack(anchor="w", pady=(o._px(2), 0))
         tk.Label(body, text="Go only for certain monsters: target one and Add it (leave empty for any).",
                  bg=o.BG, fg=o.LABEL, font=o._font(8), wraplength=o._px(280),
                  justify="left").pack(anchor="w", pady=(o._px(6), 0))
@@ -4808,6 +4934,36 @@ class ZoneWindow:
 
     def _toggle_ai(self):
         hunt_ai(self._radius.get())
+
+    def _skills_text(self):
+        n = len(skillbook.get() or [])
+        if not n:
+            return "No skills yet - type your class and press Learn skills."
+        return f"{n} skills ({skillbook_class.get() or '?'}); casting {'ON' if rotation_on.is_set() else 'off'}."
+
+    def _learn_skills(self):
+        cls = (self._class.get() or "").strip()
+        if not cls:
+            print("SKILLS: type your class first (e.g. Spellsinger).")
+            return
+        keys = ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "1", "2", "3", "4", "5"]
+        self._skills_status.config(text=f"Learning {cls} skills from gemma3...")
+
+        def done(skills):
+            try:
+                self.window.after(0, lambda: self.window.winfo_exists()
+                                  and self._skills_status.config(text=self._skills_text()))
+            except Exception:
+                pass
+
+        learn_skills(cls, keys, done=done)
+
+    def _toggle_skills(self):
+        toggle_skill_rotation()
+        try:
+            self._skills_status.config(text=self._skills_text())
+        except Exception:
+            pass
 
     def _bump(self, delta):
         """The - / + buttons: change the radius and keep it 100..5000."""
@@ -11246,6 +11402,7 @@ def main():
         start_background(autowalk_loop, "autowalk"),
         start_background(roam_loop, "auto-roam"),
         start_background(geowalk_loop, "auto-walk"),
+        start_background(skill_rotation_loop, "skills"),
         start_background(retaliate_loop, "retaliate"),
         start_background(ress_loop, "auto-ress"),
         start_background(party_ress_loop, "party-ress"),
