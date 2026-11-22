@@ -11,6 +11,10 @@ leaves the machine. Every failure path returns a safe default (keep hunting),
 so a slow or missing model never stalls or misdirects the character.
 """
 import json
+import os
+import shutil
+import subprocess
+import time
 import urllib.request
 
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
@@ -67,6 +71,81 @@ def decide_hunt(state, model=MODEL, url=OLLAMA_URL, timeout=TIMEOUT_SECONDS):
             return "HUNT_HERE", "", "named spot not in list, hunting here"
         return "GO_SPOT", match, reason
     return action, "", reason
+
+
+def _base(url):
+    return url.rsplit("/api/", 1)[0]
+
+
+def ollama_running(url=OLLAMA_URL, timeout=2):
+    """True if the Ollama server answers on its port."""
+    try:
+        with urllib.request.urlopen(_base(url) + "/api/tags", timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _ollama_exe():
+    """Path to Ollama: the tray app (starts the server the way the user does)
+    if present, else the CLI, else whatever is on PATH. None if not found."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        os.path.join(local, "Programs", "Ollama", "ollama app.exe"),
+        os.path.join(local, "Programs", "Ollama", "ollama.exe"),
+        r"C:\Program Files\Ollama\ollama app.exe",
+        r"C:\Program Files\Ollama\ollama.exe",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    found = shutil.which("ollama")
+    return found
+
+
+def start_ollama():
+    """Launch Ollama (detached, no console) if it isn't running. Best-effort;
+    returns True if it was started or is already up."""
+    if ollama_running():
+        return True
+    exe = _ollama_exe()
+    if not exe:
+        print("AI: Ollama isn't installed where I can find it; start it yourself for AI Hunt.")
+        return False
+    try:
+        # The tray app starts the server itself; the bare CLI needs "serve".
+        args = [exe] if exe.lower().endswith("app.exe") else [exe, "serve"]
+        flags = 0x00000008 | 0x08000000  # DETACHED_PROCESS | CREATE_NO_WINDOW
+        subprocess.Popen(args, creationflags=flags, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"AI: starting Ollama ({os.path.basename(exe)})...")
+        return True
+    except Exception as e:
+        print(f"AI: couldn't start Ollama ({e}); start it yourself for AI Hunt.")
+        return False
+
+
+def ensure_ready(model=MODEL, url=OLLAMA_URL, start_wait=60):
+    """On helper startup: make sure Ollama is running (start it if not) and
+    gemma3 is loaded, so AI Hunt is ready. Best-effort and silent on failure -
+    AI Hunt still falls back to plain hunting if the model never comes up."""
+    try:
+        if not ollama_running(url):
+            if not start_ollama():
+                return False
+            deadline = time.monotonic() + start_wait
+            while time.monotonic() < deadline and not ollama_running(url):
+                time.sleep(2)
+            if not ollama_running(url):
+                print("AI: Ollama did not come up in time; AI Hunt will keep trying.")
+                return False
+        print(f"AI: loading {model} so AI Hunt is ready...")
+        if warm_model(model, url):
+            print(f"AI: {model} is loaded and ready.")
+            return True
+    except Exception as e:
+        print(f"AI: could not get the model ready ({e}).")
+    return False
 
 
 def warm_model(model=MODEL, url=OLLAMA_URL, keep="10m", timeout=300):

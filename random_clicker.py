@@ -11218,6 +11218,20 @@ def main():
         print("LICENSE: no valid license - quitting.")
         return 0
     load_character_names()
+
+    # Get the local AI model ready in the background (start Ollama if needed,
+    # load gemma3) so AI Hunt is instant. Never blocks startup or matters if
+    # Ollama isn't installed - AI Hunt falls back to plain hunting.
+    def _ready_ai_model():
+        try:
+            sys.path.insert(0, os.path.join(SCRIPT_DIR, "tools"))
+            import l2_brain
+            l2_brain.ensure_ready("gemma3:12b")
+        except Exception as e:
+            print(f"AI: model warm-up skipped ({e}).")
+
+    threading.Thread(target=_ready_ai_model, name="ai-model-ready", daemon=True).start()
+
     workers = [
         start_background(clicker_loop, "clicker"),
         start_background(screenshot_loop, "screenshots"),
