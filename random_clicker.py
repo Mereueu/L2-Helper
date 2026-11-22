@@ -2590,6 +2590,8 @@ geowalk_status = LatestValue()  # the walker's latest note (shown as a live stat
 zone_radius_value = LatestValue()  # last radius typed in the Hunt Zone window
 zone_radius_value.set(800.0)
 geowalk_zone_center = LatestValue()  # (x, y) the running hunt zone is centred on, else None
+ai_center = LatestValue()  # (x, y) the gemma3 brain points AI HUNT at (a saved spot or where you stand)
+AI_DECIDE_SECONDS = 30  # how often the AI HUNT brain re-decides where to hunt
 # The Hunt Zone window's live top-down map: a loop fills it while the window is
 # open, the window draws the zone circle over it.
 ZONE_MAP_INTERVAL = 0.25
@@ -2810,6 +2812,94 @@ def hunt_zone(radius):
                            "Press it again to stop.")
 
 
+def ai_decision_loop(game, radius):
+    """While AI HUNT is on: every AI_DECIDE_SECONDS, ask the local gemma3 brain
+    (tools/l2_brain.py) where to hunt and point ai_center at it - a saved spot,
+    or where the character stands. Its own thread; reads memory off the Tk
+    thread. Any failure just keeps hunting where it is."""
+    try:
+        sys.path.insert(0, os.path.join(SCRIPT_DIR, "tools"))
+        import l2_brain
+    except Exception as e:
+        print(f"AI HUNT: strategy brain unavailable ({e}); it will just hunt where you are.")
+        return
+    l2_brain.warm_model()  # load gemma3 so the first decision is fast
+    last_warm = time.monotonic()
+    while geowalk_on.is_set() and geowalk_mode.get() == "aihunt":
+        reader = _game_reader()
+        pos = None
+        if reader is not None:
+            try:
+                loc = reader.location()
+                pos = (float(loc[0]), float(loc[1])) if loc else None
+            except Exception:
+                pos = None
+        if pos is not None:
+            try:
+                nearby = len(reader.nearby(origin=pos, radius=radius))
+            except Exception:
+                nearby = 0
+            spots = [s for s in (walk_spots.get() or []) if s and s.get("name") and "x" in s and "y" in s]
+            by_name = {s["name"]: s for s in spots}
+            current, best = None, None
+            for s in spots:
+                d = ((pos[0] - s["x"]) ** 2 + (pos[1] - s["y"]) ** 2) ** 0.5
+                if best is None or d < best:
+                    best, current = d, s["name"]
+            if best is not None and best > radius + 400:
+                current = None  # not actually at any saved spot
+            state = {"nearby_monsters": nearby, "spots": list(by_name), "current_spot": current, "place": None}
+            try:
+                action, spot, reason = l2_brain.decide_hunt(state)
+            except Exception as e:
+                action, spot, reason = "HUNT_HERE", "", f"brain error ({type(e).__name__})"
+            if action == "GO_SPOT" and spot in by_name:
+                s = by_name[spot]
+                ai_center.set((float(s["x"]), float(s["y"])))
+                print(f"AI HUNT: -> {spot} ({reason})")
+            else:
+                ai_center.set(pos)
+                print(f"AI HUNT: hunting here ({reason})")
+        # Wait for the next decision; re-warm the model every couple of minutes.
+        for _ in range(int(AI_DECIDE_SECONDS * 2)):
+            if not (geowalk_on.is_set() and geowalk_mode.get() == "aihunt"):
+                return
+            if time.monotonic() - last_warm > 120:
+                l2_brain.warm_model()
+                last_warm = time.monotonic()
+            time.sleep(0.5)
+
+
+def hunt_ai(radius):
+    """AI HUNT: gemma3 decides where to hunt (keep hunting here, or move to one
+    of your saved spots when an area empties out); the geodata walker and Auto
+    Hunt do the moving and fighting. Toggles a walk already on off."""
+    if geowalk_on.is_set():
+        geowalk_on.clear()
+        geowalk_zone_center.set(None)
+        ai_center.set(None)
+        print("AI HUNT: off.")
+        return
+    try:
+        radius = float(radius)
+    except (TypeError, ValueError):
+        print("AI HUNT: type a radius in world units first (e.g. 800).")
+        return
+    if radius < 100:
+        print("AI HUNT: radius too small - use at least 100.")
+        return
+    game = game_hwnd()
+    if game not in game_windows():
+        print("AI HUNT: click into the game first.")
+        return
+    zone_radius_value.set(radius)
+    geowalk_zone_radius.set(radius)
+    ai_center.set(None)
+    _start_geowalk("aihunt", f"AI HUNT: on - gemma3 decides where to hunt within {radius:.0f} units, "
+                             "moving to your saved spots when an area is empty. Press again to stop.")
+    threading.Thread(target=ai_decision_loop, args=(game, radius), name="ai-hunt", daemon=True).start()
+
+
 def nearby_players():
     """[(distance, name, cid)] for other player characters around you, nearest
     first, names resolved from memory. [] if no reader / none in range."""
@@ -2936,8 +3026,10 @@ def geowalk_loop(stop_event):
         path_mode = geowalk_mode.get() == "path"
         zone_mode = geowalk_mode.get() == "zone"
         follow_mode = geowalk_mode.get() == "follow"
+        aihunt_mode = geowalk_mode.get() == "aihunt"
         label = ("WALK PATH" if path_mode else "PATROL" if patrolling
-                 else "FOLLOW" if follow_mode else "HUNT ZONE" if zone_mode else "AUTO WALK")
+                 else "FOLLOW" if follow_mode else "AI HUNT" if aihunt_mode
+                 else "HUNT ZONE" if zone_mode else "AUTO WALK")
         vitals = LatestValue()
 
         def note(text, label=label):  # print, and publish as the live status line
@@ -2967,10 +3059,11 @@ def geowalk_loop(stop_event):
             folder=GEOWALK_FOLDER, typing_lock=_typing_lock,
             stops=[(s["x"], s["y"], s.get("z")) for s in walk_spots.get() if s] if patrolling else None,
             path=geowalk_path.get() if path_mode else None,
-            zone_radius=geowalk_zone_radius.get() if (zone_mode or follow_mode) else None,
+            zone_radius=geowalk_zone_radius.get() if (zone_mode or follow_mode or aihunt_mode) else None,
             anchor_cid=follow_anchor.get() if follow_mode else None,
+            center_source=ai_center.get if aihunt_mode else None,
             wanted_types=wanted_types,
-            wasd=zone_mode or follow_mode or patrolling or (path_mode and wasd_steer.is_set()),  # zone/follow/patrol always WASD
+            wasd=zone_mode or follow_mode or aihunt_mode or patrolling or (path_mode and wasd_steer.is_set()),  # zone/follow/ai/patrol always WASD
             fight_pause=pause_for_fights.is_set(), fighting=lambda: bool(current_target.get()),
             loop=patrolling or path_mode, vitals=vitals.get, record=not path_mode, see=not path_mode,
             target_key=spam_key_vk(hunt_target_key.get() or ""),
@@ -4687,6 +4780,12 @@ class ZoneWindow:
         self._count.pack(anchor="w", pady=(o._px(2), 0))
         self._start_button = o._button(body, "Start here", self._toggle)
         self._start_button.pack(anchor="w", pady=(o._px(6), 0))
+        self._ai_button = o._button(body, "AI Hunt (gemma3)", self._toggle_ai)
+        self._ai_button.pack(anchor="w", pady=(o._px(4), 0))
+        tk.Label(body, text="AI Hunt: a local gemma3 model decides whether to keep hunting here or move to one "
+                 "of your saved SPOTS when an area empties out. Keep Ollama running with gemma3.",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(280),
+                 justify="left").pack(anchor="w", pady=(o._px(2), 0))
         tk.Label(body, text="Go only for certain monsters: target one and Add it (leave empty for any).",
                  bg=o.BG, fg=o.LABEL, font=o._font(8), wraplength=o._px(280),
                  justify="left").pack(anchor="w", pady=(o._px(6), 0))
@@ -4706,6 +4805,9 @@ class ZoneWindow:
 
     def _toggle(self):
         hunt_zone(self._radius.get())
+
+    def _toggle_ai(self):
+        hunt_ai(self._radius.get())
 
     def _bump(self, delta):
         """The - / + buttons: change the radius and keep it 100..5000."""

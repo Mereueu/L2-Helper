@@ -802,7 +802,7 @@ class GeoWalker:
                  wasd=False, fight_pause=False, fighting=None, zone_center=None, zone_radius=None,
                  wanted_types=None, vitals=lambda: None, show_tip=lambda xy: None, dot=None,
                  record=False, see=False, target_key=None, attack_key=None, attack_range=None,
-                 anchor_cid=None):
+                 anchor_cid=None, center_source=None):
         self.game, self.stop, self.busy = game, stop, busy
         self.record = False  # recording only ever fed the (now removed) vision model
         self.rec = None
@@ -854,6 +854,13 @@ class GeoWalker:
         self.zone_mode = zone_radius is not None
         self.zone_center = tuple(zone_center[:2]) if zone_center else None
         self.zone_radius = zone_radius
+        # AI Hunt: an external brain (gemma3) re-points the zone centre each tick -
+        # a chosen saved spot, or where the character stands. All the zone
+        # machinery (travel to the centre over the geodata, roam, Auto Hunt) is
+        # reused; center_source() returns (x, y) or None (keep the current centre).
+        self._center_source = center_source
+        if center_source is not None and zone_radius is not None:
+            self.zone_mode = True
         # Follow mode: the zone's centre tracks another character (anchor_cid),
         # read live from memory, so the whole hunt moves with them. All the zone
         # machinery below (return-to-zone, wanted monsters, roam) is reused.
@@ -1597,6 +1604,14 @@ class GeoWalker:
                     mloc = None
                 if mloc is not None:
                     pos[0], pos[1], z = float(mloc[0]), float(mloc[1]), float(mloc[2])
+            # AI Hunt: let the external brain re-point the zone centre.
+            if self._center_source is not None:
+                try:
+                    c = self._center_source()
+                except Exception:
+                    c = None
+                if c:
+                    self.zone_center = (float(c[0]), float(c[1]))
             # Follow: slide the zone's centre onto the character we're anchored to.
             if self.anchor_mode:
                 self._refresh_anchor()

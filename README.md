@@ -65,6 +65,12 @@ A Windows overlay helper for Lineage II (PC version).
   a radius you can adjust, and "Add target" to go only for certain monster types. Dragged more than
   200 units past the edge (a fight pulled you out), it turns Auto Hunt off (Z), drops the target
   (Esc) and walks back in, then turns Auto Hunt on again.
+- **AI Hunt**: a local LLM (Ollama **gemma3**) decides *where* to hunt. Open the **Hunt Zone** window,
+  set a radius and press **AI Hunt (gemma3)**: every ~30 s the model looks at how many monsters are
+  around you and your saved **Spots**, and either keeps hunting where you are or sends the character to
+  one of your spots when an area empties out - the geodata walker travels there and Auto Hunt fights, as
+  in Hunt Zone. It never rests (HP/MP is left to the game). Needs Ollama running with `gemma3:12b` and a
+  couple of saved Spots to move between; if the model is unreachable it just keeps hunting in place.
 - **Follow**: the same hunt, but the zone tracks another character you pick instead of standing
   still - so your character keeps killing near them wherever they go. Pick a nearby character from
   the list (names read from memory), set a radius, Start; the zone centre slides onto their live
