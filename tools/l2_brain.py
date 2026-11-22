@@ -151,25 +151,28 @@ def ensure_ready(model=MODEL, url=OLLAMA_URL, start_wait=60):
 SKILL_KINDS = ("attack", "debuff", "buff", "heal")
 
 
-def generate_skillbook(class_name, keys, model=MODEL, url=OLLAMA_URL, timeout=90):
-    """Ask gemma3 for a practical Lineage 2 Interlude hunting rotation for
-    `class_name`, laid out on `keys` (the hotkeys the character uses). Returns a
-    list of {key, name, kind, cooldown, mp_frac, needs_target, priority}, each
-    validated, or [] on failure. The hotkey->skill layout is gemma3's best
-    guess from the class; the player can edit the saved file to match their bar."""
+def generate_skillbook(class_name, keys, game="current retail Lineage 2", model=MODEL, url=OLLAMA_URL, timeout=90):
+    """Ask gemma3 for a practical hunting rotation for `class_name` on the given
+    `keys`, for `game` (the current RETAIL/official Lineage 2 by default, with
+    its modern awakened classes - NOT Interlude). Returns a list of
+    {key, name, kind, cooldown, mp_frac, needs_target, priority}, each validated,
+    or [] on failure. The hotkey->skill layout is gemma3's best guess from the
+    class; the player edits the saved file to match their real bar."""
     keys = [str(k).lower() for k in keys]
     system = (
-        "You are a Lineage 2 Interlude expert. Given a character CLASS and a list of HOTKEYS, produce a "
-        "practical solo-hunting skill rotation for that class using ONLY those hotkeys. For each skill give: "
-        "key (one of the hotkeys), name (the real Interlude skill name), kind (attack, debuff, buff or heal), "
-        "cooldown (seconds, realistic for Interlude), mp_frac (roughly what fraction of the MP bar 0..1 it "
+        f"You are an expert on {game} - the official live/global servers and their modern classes "
+        "(post-awakening), NOT the old Interlude/C6 chronicle. Given a character CLASS (the input may also "
+        "name the server or game update) and a list of HOTKEYS, produce a practical solo-hunting skill "
+        "rotation for that class in that version, using ONLY those hotkeys. For each skill give: key (one of "
+        "the hotkeys), name (the real skill name as it is in the current retail game), kind (attack, debuff, "
+        "buff or heal), cooldown (seconds, realistic), mp_frac (roughly what fraction of the MP bar 0..1 it "
         "costs), needs_target (true for things cast on an enemy, false for self-buffs/heals), priority "
         "(1 = cast first). Put the main damage skills first on the earliest keys and self-buffs on later keys. "
         "Use at most as many skills as there are hotkeys, and never invent a hotkey not in the list. "
-        'Reply with ONLY JSON: {"skills":[{"key":"f1","name":"Wind Strike","kind":"attack","cooldown":3,'
-        '"mp_frac":0.03,"needs_target":true,"priority":1}]}'
+        'Reply with ONLY JSON: {"skills":[{"key":"f1","name":"<real skill name>","kind":"attack","cooldown":3,'
+        '"mp_frac":0.05,"needs_target":true,"priority":1}]}'
     )
-    user = f"CLASS: {class_name}\nHOTKEYS: {', '.join(keys)}"
+    user = f"GAME: {game}\nCLASS: {class_name}\nHOTKEYS: {', '.join(keys)}"
     try:
         body = json.dumps({
             "model": model,
