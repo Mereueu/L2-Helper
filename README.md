@@ -33,7 +33,7 @@ A Windows overlay helper for Lineage II (PC version).
     or the status window of the game in front) and the healer is alive: Spam off, switch to the
     healer, click the dead character's name in the party window, click the resurrection skill
     (found by its icon - Blessed Resurrection, built in), switch to the dead character, press OK
-    on the offer, press Z (Auto Hunt), Spam on again. The healer is Thyme unless
+    on the offer, press Z (Auto Hunt), Spam on again. The healer is X unless
     `party_ress.json` next to the program says `{"healer": "Name"}`.
 - **MultiView**: live previews of every game window, docked to the right edge of the screen;
   click one to switch. Each tile is labelled with its character's name (from memory). Its
