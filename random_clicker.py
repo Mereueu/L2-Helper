@@ -26,6 +26,7 @@ thread runs the overlay window.
 
 import asyncio
 import base64
+import collections
 import ctypes
 import datetime
 import hashlib
@@ -265,6 +266,7 @@ MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
+MOUSEEVENTF_WHEEL = 0x0800
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
 SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
 VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
@@ -603,7 +605,7 @@ def overlay_input_open():
     """True while an overlay window you can type into is open, so hotkeys
     and key spam must not fire."""
     return (names_editor_open.is_set() or scan_window_open.is_set() or spam_editor_open.is_set()
-            or mirror_editor_open.is_set())
+            or mirror_editor_open.is_set() or wtp_window_open.is_set())
 
 
 def load_names(path, slots):
@@ -1316,6 +1318,69 @@ def watch_add_target():
         return (tp["cid"], tp["dist"]) if tp else None
     except Exception:
         return None
+
+
+_item_names_cache = None
+_item_names_lock = threading.Lock()
+
+
+def _item_name_map():
+    """{itemId: name} from the local cache l2_item_names.tsv next to this script
+    (one line "id<TAB>name"). Loaded once and reused; {} if the file is missing."""
+    global _item_names_cache
+    with _item_names_lock:
+        if _item_names_cache is None:
+            m = {}
+            try:
+                with open(os.path.join(SCRIPT_DIR, "l2_item_names.tsv"), encoding="utf-8") as f:
+                    for line in f:
+                        p = line.rstrip("\n").split("\t", 1)
+                        if len(p) == 2 and p[0].isdigit():
+                            m[int(p[0])] = p[1]
+            except Exception:
+                pass
+            _item_names_cache = m
+        return _item_names_cache
+
+
+# Visible-equipment ("paperdoll") slots on a player's actor object, as offsets
+# from the actor address. Only the items DRAWN on the character live here
+# (weapon, armour, cloak, circlet, boots); jewels, artifacts, talismans and the
+# bag are never sent to your client for other players. What shows is the
+# APPEARANCE - a class look or a costume can differ from the real item.
+GEAR_SLOTS = ((0x698, "Weapon"), (0x69C, "Chest"), (0x6A0, "Sigil/Offhand"),
+              (0x6A4, "Cloak"), (0x6AC, "Belt"), (0x6B0, "Circlet"), (0xB78, "Boots"))
+
+
+def read_target_gear():
+    """The current target's visible equipped items, as display lines. Reads the
+    game's memory, so call it OFF the Tk thread. On demand only (never looped)."""
+    reader = _game_reader()
+    if reader is None:
+        return ["Memory off - run the helper as administrator."]
+    try:
+        if not reader.has_target():
+            return ["No target. Select a character in-game, then Read."]
+        a = reader.target()
+        if not a:
+            return ["No target."]
+
+        def rd(off):
+            b = reader.read(a + off, 4)
+            return struct.unpack("<I", b)[0] if b and len(b) == 4 else 0
+
+        names = _item_name_map()
+        lines = []
+        for off, label in GEAR_SLOTS:
+            w = rd(off)
+            if 1 <= w <= 99999:
+                lines.append(f"{label}: {names.get(w) or f'id {w} (newer - not in list)'}")
+        circ = rd(0x6B0)
+        if not lines and not (40000 <= circ <= 99999):
+            return ["Target doesn't look like a player (or is out of range)."]
+        return lines or ["Target has no visible gear."]
+    except Exception as e:
+        return [f"Couldn't read the target ({e})."]
 
 
 def watch_add_name(name):
@@ -2066,6 +2131,8 @@ async def _ress_async(stop_event):
             # turned on may be another program, or a game since closed).
             if front != window.get() and front not in game_windows():
                 continue
+            if on is ress_on and _autopilot_owns(front):
+                continue  # the autopilot accepts (and restarts Auto Hunt) for its own game
             ok = await _dialog_ok_now(engine, area, anchor, front, find_ok)
             if ok:
                 print(f"{name}: {what} - pressing OK at {ok}.")
@@ -2075,7 +2142,8 @@ async def _ress_async(stop_event):
                     await _auto_hunt_after_ress(engine, front, stop_event)
                 break
         # One background game a turn. P. Ress waits for the offer in its own way.
-        others = [h for h in game_windows() if h != front] if ress_on.is_set() else []
+        others = ([h for h in game_windows() if h != front and not _autopilot_owns(h)]
+                  if ress_on.is_set() else [])
         if others and not clicked and not party_ress_busy.is_set():
             turn += 1
             hwnd = others[turn % len(others)]
@@ -2163,6 +2231,297 @@ def party_ress():
               "resurrects it.")
 
 
+# ------------------------------------------------------------
+# WhatsApp alerts: ask the WhatsApp bot (running next door on this PC) to send
+# a message to the CP group when a party member dies. Who died is named from
+# the CP list (party-window order). Config in whatsapp_alerts.json; the token
+# must match the WhatsApp bot's config.js notify.token.
+# ------------------------------------------------------------
+WHATSAPP_ALERTS_PATH = os.path.join(SCRIPT_DIR, "whatsapp_alerts.json")
+WHATSAPP_ALERTS_DEFAULT = {
+    "enabled": False,
+    "url": "http://127.0.0.1:8787/notify",
+    "token": "",  # set in whatsapp_alerts.json (must match the bot's config.js notify.token)
+    "cooldown_seconds": 60,
+}
+wa_alerts_settings = LatestValue()
+wa_alerts_on = threading.Event()  # set while the WhatsApp toggle is on
+
+
+def _load_wa_alerts_settings():
+    data = dict(WHATSAPP_ALERTS_DEFAULT)
+    try:
+        with open(WHATSAPP_ALERTS_PATH, encoding="utf-8") as f:
+            loaded = json.load(f)
+        data.update({k: v for k, v in loaded.items() if k in WHATSAPP_ALERTS_DEFAULT})
+    except (OSError, ValueError, AttributeError):
+        pass
+    return data
+
+
+def save_wa_alerts_settings():
+    temp_path = WHATSAPP_ALERTS_PATH + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(wa_alerts_settings.get(), f, indent=1)
+    os.replace(temp_path, WHATSAPP_ALERTS_PATH)
+
+
+wa_alerts_settings.set(_load_wa_alerts_settings())
+if wa_alerts_settings.get().get("enabled"):
+    wa_alerts_on.set()
+
+
+def wa_alerts():
+    """WhatsApp overlay toggle: alert the CP's WhatsApp group when a member dies."""
+    s = dict(wa_alerts_settings.get())
+    if wa_alerts_on.is_set():
+        wa_alerts_on.clear()
+        s["enabled"] = False
+        print("WhatsApp: off.")
+    else:
+        wa_alerts_on.set()
+        s["enabled"] = True
+        print("WhatsApp: on - will message the CP group when a party member dies.")
+    wa_alerts_settings.set(s)
+    try:
+        save_wa_alerts_settings()
+    except OSError as e:
+        print(f"WhatsApp: couldn't save settings: {e}")
+
+
+def notify_whatsapp(text, private=False):
+    """POST a message to the local WhatsApp bot (daemon thread, errors swallowed).
+    private=True: to your own "Message yourself" chat, not the CP group - for
+    anything others mustn't see (e.g. the phone link)."""
+    s = wa_alerts_settings.get()
+    url, token = s.get("url"), s.get("token")
+    if not url or not token:
+        return
+
+    def _send():
+        import urllib.request
+        payload = {"token": token, "message": text}
+        if private:
+            payload["to"] = "me"
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                resp.read()
+        except Exception as e:
+            print(f"WhatsApp: couldn't reach the bot ({e}).")
+
+    threading.Thread(target=_send, name="wa-notify", daemon=True).start()
+
+
+# ------------------------------------------------------------
+# Party-area calibration for the WhatsApp death alerts. The party window can be
+# docked anywhere, and a dead member looks like a greyed-out slot, so we learn
+# WHERE the party window is (once, with the party alive) and then watch only
+# there. Region is stored relative to the game's client, in party_area.json.
+# ------------------------------------------------------------
+PARTY_AREA_PATH = os.path.join(SCRIPT_DIR, "party_area.json")
+party_cal = LatestValue()  # {"dx","dy","w","h","col"} client-relative, or None
+
+
+def _load_party_cal():
+    try:
+        with open(PARTY_AREA_PATH, encoding="utf-8") as f:
+            c = json.load(f)
+        if all(k in c for k in ("dx", "dy", "w", "h", "col")):
+            return c
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return None
+
+
+def save_party_cal():
+    temp_path = PARTY_AREA_PATH + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(party_cal.get(), f, indent=1)
+    os.replace(temp_path, PARTY_AREA_PATH)
+
+
+party_cal.set(_load_party_cal())
+
+
+def _find_party_members(bgra, w, h, col=None):
+    """Two-pass party reader over a captured region (BGRA bytes, w x h).
+    Returns members sorted top->bottom: [{"top","x0","hp","dead"}]. ALIVE pass:
+    a bright-blue MP bar with a red HP (or gold CP) bar. DEAD pass: a dim/greyed
+    blue MP bar with no red HP, at the party's bar column `col` (so empty noise
+    elsewhere isn't read as a death). col None = derive it from the alive ones."""
+    import numpy as np
+    a = np.frombuffer(bgra, np.uint8).reshape(h, w, 4)[..., 2::-1].astype(np.int16)  # RGB
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    mx, mn = a.max(2), a.min(2)
+    bright = (mx > 100) & (mx - mn > 60)
+    blue_bright = bright & (b > r + 40)
+    blue_dim = (b >= 45) & (b - r > 22) & (b - g > 12) & (mx <= 115)
+    red = bright & (r > g + 50) & (r > b + 50) & (g < 110)
+    gold = bright & (r > b + 60) & (g > b + 30) & ~red
+
+    def run_end(mask, y, x0, width):
+        if y < 0 or y >= h:
+            return 0.0
+        cols = np.flatnonzero(mask[y, x0:x0 + width])
+        return (cols[-1] + 1) / width if cols.size else 0.0
+
+    def bar_width(mask, y, x0):
+        run = np.flatnonzero(mask[y, x0:x0 + 220])
+        if run.size <= 1:
+            return run.size
+        return int(np.argmin(np.diff(run) == 1)) + 1 if not np.all(np.diff(run) == 1) else run.size
+
+    alive, y = [], 1
+    while y < h - 2:
+        cols = np.flatnonzero(blue_bright[y])
+        if cols.size >= 20 and not blue_bright[y - 1, cols[0]:cols[0] + 20].any():
+            x0 = int(cols[0])
+            wdt = max(bar_width(blue_bright, y, x0), 60)
+            if run_end(red, y - 6, x0, wdt) > 0.15 or run_end(gold, y - 14, x0, wdt) > 0.15:
+                alive.append({"top": y, "x0": x0, "hp": float(run_end(red, y - 6, x0, wdt)),
+                              "dead": False})
+                y += 6
+                continue
+        y += 1
+
+    anchor = col if col is not None else (
+        int(np.median([m["x0"] for m in alive])) if alive else None)
+
+    dead, y = [], 1
+    while y < h - 2:
+        cols = np.flatnonzero(blue_dim[y])
+        if cols.size >= 25 and not blue_dim[y - 1, cols[0]:cols[0] + 20].any():
+            x0 = int(cols[0])
+            wdt = max(bar_width(blue_dim, y, x0), 60)
+            near_alive = any(abs(y - m["top"]) <= 10 for m in alive)
+            same_col = (abs(x0 - anchor) <= 10) if anchor is not None else (x0 < w * 0.5)
+            no_red = run_end(red, y - 6, x0, wdt) <= 0.10 and run_end(red, y, x0, wdt) <= 0.10
+            if not near_alive and same_col and no_red:
+                dead.append({"top": y, "x0": x0, "hp": 0.0, "dead": True})
+                if anchor is None:
+                    break  # no alive anchor: only the topmost slot is a real member
+                y += 6
+                continue
+        y += 1
+
+    return sorted(alive + dead, key=lambda m: m["top"]), anchor
+
+
+def calibrate_party_area(hwnd):
+    """Learn where the party window is from the game `hwnd` (party must be
+    visible with at least one LIVING member). Saves the area. (ok, message)."""
+    import numpy as np
+    if not hwnd:
+        return False, "No game window to read."
+    shot = window_picture(hwnd)
+    if shot is None:
+        return False, "Couldn't read the game window (is it minimized?)."
+    cw, ch, bgra = shot
+    members, _ = _find_party_members(bgra, cw, ch)
+    # Drop your OWN status bars (top-left, flush left before any portrait icon);
+    # party-member bars sit to the right of each member's class icon.
+    alive = [m for m in members if not m["dead"] and m["x0"] >= 35]
+    if not alive:
+        return False, ("Couldn't find the party - open the party window with living "
+                       "members on screen, then try again.")
+    # The party window is the largest group of bars sharing a column; on a tie
+    # prefer the leftmost column (the party sits left of stray buff-icon colours).
+    best, best_key = [], None
+    for m in alive:
+        group = [n for n in alive if abs(n["x0"] - m["x0"]) <= 8]
+        gx = int(np.median([n["x0"] for n in group]))
+        key = (len(group), -gx)
+        if best_key is None or key > best_key:
+            best, best_key = group, key
+    alive = best
+    tops = sorted(m["top"] for m in alive)
+    col = int(np.median([m["x0"] for m in alive]))
+    pitch = int(np.median(np.diff(tops))) if len(tops) > 1 else 56
+    dx = max(0, col - 50)
+    dy = max(0, tops[0] - pitch)  # room for a dead slot above the first living one
+    rw = min(cw - dx, 380)
+    rh = min(ch - dy, (tops[-1] - tops[0]) + pitch * 4 + 40)
+    party_cal.set({"dx": dx, "dy": dy, "w": rw, "h": rh, "col": col - dx,
+                   "char": character_names.get(hwnd) or ""})
+    try:
+        save_party_cal()
+    except OSError as e:
+        return False, f"Couldn't save the party area: {e}"
+    return True, f"Party area set ({len(alive)} member(s) found)."
+
+
+def _party_deaths_in_picture(bgra, w, h):
+    """Members in the calibrated party area within a game picture (bgra, w x h):
+    [{"top","x0","hp","dead"}] top->bottom, or None if not calibrated."""
+    cal = party_cal.get()
+    if not cal:
+        return None
+    import numpy as np
+    a = np.frombuffer(bgra, np.uint8).reshape(h, w, 4)
+    x0, y0 = cal["dx"], cal["dy"]
+    x1, y1 = min(w, x0 + cal["w"]), min(h, y0 + cal["h"])
+    if x1 - x0 < 20 or y1 - y0 < 20:
+        return None
+    sub = a[y0:y1, x0:x1].tobytes()
+    members, _ = _find_party_members(sub, x1 - x0, y1 - y0, col=cal["col"])
+    return members
+
+
+def _own_hp_in_picture(bgra, w, h):
+    """The main character's own HP (0..1) from the status window in a game
+    picture, or None if the status window isn't found. Mirrors read_bar(.,1)."""
+    found = find_status_labels(w, h, bgra)
+    if not found:
+        return None
+    return _hp_bar_at(bgra, w, h, *found[0])
+
+
+def _hp_bar_at(bgra, w, h, lx, ly):
+    """The HP bar's fill (0..1) for a status window whose labels are at
+    (lx, ly) in the picture, or None if the bar would be off the picture."""
+    top = ly + STATUS_LABEL_PITCH  # k=1: the HP bar
+    bx = lx + BAR_X[0]
+    bw = BAR_X[1] - BAR_X[0] + 1
+    if bx < 0 or top < 0 or bx + bw > w or top + BAR_ROWS[-1] >= h:
+        return None
+    last = -1
+    for x in range(bw):
+        filled = 0
+        for yy in BAR_ROWS:
+            i = ((top + yy) * w + (bx + x)) * 4
+            b, g, r = bgra[i], bgra[i + 1], bgra[i + 2]
+            if max(r, g, b) > 110 and max(r, g, b) - min(r, g, b) > 70:
+                filled += 1
+        if filled >= 2:
+            last = x
+    return (last + 1) / bw
+
+
+def party_game_hwnd():
+    """The game to read the party from: the one calibration was done on (matched
+    by character name), else the game in front, else the overlay's current game."""
+    cal = party_cal.get()
+    if cal and cal.get("char"):
+        hwnd = _window_of(cal["char"])
+        if hwnd:
+            return hwnd
+    front = user32.GetForegroundWindow()
+    if front in game_windows():
+        return front
+    g = game_hwnd()
+    return g if g in game_windows() else (game_windows()[0] if game_windows() else None)
+
+
+def set_party_area():
+    """Overlay button: calibrate the party area from the current game."""
+    ok, msg = calibrate_party_area(party_game_hwnd())
+    print(f"WhatsApp party area: {msg}")
+    return ok, msg
+
+
 def read_party(hwnd):
     """The party window's members in game window hwnd (it must be in front):
     [{"cp", "hp": 0..1, "name_at": (x, y) screen point of the name}]. Each
@@ -2190,7 +2549,13 @@ def read_party(hwnd):
         # The top row of an MP bar: a long blue run with no blue right above.
         if cols.size >= 20 and not blue[y - 1, cols[0]:cols[0] + 20].any():
             x0 = int(cols[0])
-            if not (status and abs(x0 - status[0]) < 40 and 0 <= y - status[1] < 60):
+            near_status = status and abs(x0 - status[0]) < 40 and 0 <= y - status[1] < 60
+            # A real member slot also has a coloured HP (red) or CP (gold) bar; a
+            # bare blue run (terrain, chat, other UI) is not a member - skip it,
+            # so empty noise below the party window isn't read as a dead member.
+            has_bar = (run_end(red, y - 6, x0, 60) > 0.15
+                       or run_end(gold, y - 14, x0, 60) > 0.15)
+            if not near_status and has_bar:
                 members.append({"x0": x0, "top": y})
             y += 6
         else:
@@ -2357,6 +2722,12 @@ async def _resurrect(engine, name, dead_hwnd, healer, healer_hwnd):
         print(f"PARTY RESS: {healer} targets {name} and casts the resurrection.")
         click(*icon)
         await loop_sleep(1.0)
+        if _autopilot_owns(dead_hwnd):
+            # The autopilot accepts the offer and starts Auto Hunt itself, in
+            # the background - pressing OK/Z here too would switch Auto Hunt
+            # back off (its key toggles).
+            print(f"PARTY RESS: {name} is on Autopilot - it accepts and restarts Auto Hunt itself.")
+            return True
         switch_to_game(dead_hwnd)
         await loop_sleep(1.0)
         deadline = time.monotonic() + PARTY_RESS_OFFER_SECONDS
@@ -2441,6 +2812,72 @@ def party_ress_loop(stop_event):
         party_ress_on.clear()
 
 
+async def _wa_alert_async(stop_event):
+    """While the WhatsApp toggle is on: read the calibrated party area and
+    message the CP group when a member's slot greys out (dies). Reads the game's
+    own picture (works behind the overlay); names come from the CP list order."""
+    seen = {}       # name -> checks in a row it looked dead
+    episode = set()  # names already alerted while still dead (one alert per death)
+    last = {}       # name -> time.monotonic() of the last alert (cooldown vs flicker)
+    warned_uncal = False
+    while not stop_event.is_set():
+        await asyncio.to_thread(stop_event.wait, PARTY_RESS_CHECK_SECONDS)
+        if not wa_alerts_on.is_set() or party_ress_busy.is_set():
+            seen.clear()
+            continue
+        if not party_cal.get():
+            if not warned_uncal:
+                print("WhatsApp: set the party area first (Actions > Set party area).")
+                warned_uncal = True
+            continue
+        hwnd = party_game_hwnd()
+        if not hwnd:
+            seen.clear()
+            continue
+        try:
+            shot = await asyncio.to_thread(window_picture, hwnd)
+        except Exception as e:
+            print(f"WhatsApp: couldn't read the game: {e}")
+            continue
+        if shot is None:
+            continue
+        pw, ph, pbgra = shot
+        members = _party_deaths_in_picture(pbgra, pw, ph)
+        if members is None:
+            continue
+        own_hp = _own_hp_in_picture(pbgra, pw, ph)
+        # CP list: the members shown in the party window are all names but the
+        # last; the last name is YOU (your status is top-left, not in the column).
+        cp = [n for n in cp_names.get() if n]
+        column = cp[:-1]
+        self_name = cp[-1] if cp else None
+        dead = set()
+        for i, m in enumerate(members):
+            if m["dead"]:
+                dead.add(column[i] if i < len(column) else f"party position {i + 1}")
+        if own_hp is not None and own_hp <= 0.01 and self_name:
+            dead.add(self_name)
+        seen = {n: seen.get(n, 0) + 1 for n in dead}
+        cooldown = float(wa_alerts_settings.get().get("cooldown_seconds", 60) or 0)
+        now = time.monotonic()
+        for name, count in seen.items():
+            if count >= PARTY_RESS_DEAD_READINGS and name not in episode \
+                    and now - last.get(name, -1e9) >= cooldown:
+                episode.add(name)
+                last[name] = now
+                print(f"WhatsApp: {name} died - alerting the CP group.")
+                notify_whatsapp(f"💀 {name} died!")
+        episode &= set(dead)  # someone revived: let a later death alert again
+
+
+def wa_alert_loop(stop_event):
+    """While the WhatsApp toggle is on: message the CP group when a member dies."""
+    try:
+        asyncio.run(_wa_alert_async(stop_event))
+    finally:
+        wa_alerts_on.clear()
+
+
 VK_LCONTROL = 0xA2
 retaliate_on = threading.Event()  # set while RETALIATE is turned on
 retaliate_window = LatestValue()  # the window RETALIATE watches
@@ -2467,8 +2904,6 @@ def _is_glow_pink(r, g, b):
 
 def find_attack_icon(bgra=None, width=None, hwnd=None):
     """Centre (x, y) on screen of the pink attack icon, or None.
-    1) find patches of its pink glow (4-pixel grid), 2) at each patch, compare
-    the picture inside with the saved one, a few pixels around, keep the best.
     hwnd: the game to look in (default: the one RETALIATE watches)."""
     gx, gy, gw, gh = game_client_rect(hwnd or retaliate_window.get())
     top, bottom = RETALIATE_MARGINS
@@ -2483,6 +2918,90 @@ def find_attack_icon(bgra=None, width=None, hwnd=None):
         i = ((oy + y) * width + ox + x) * 4
         return bgra[i + 2], bgra[i + 1], bgra[i]
 
+    found = _match_attack_icon(pixel, w, h)
+    return None if found is None else (rx + found[0], ry + found[1])
+
+
+def attack_icon_in_picture(bgra, width, height):
+    """Centre (x, y) of the attack icon in a picture of a game window
+    (window_picture: client area only, top row first), or None - so a game
+    behind other windows can be checked too."""
+    top, bottom = RETALIATE_MARGINS
+    h = max(1, height - top - bottom)
+    # The same search done with numpy, all at once - a few ms instead of tens
+    # (a live scene always has some pinkish effects to check).
+    try:
+        import numpy as np
+        a = np.frombuffer(bgra, np.uint8, count=width * height * 4).reshape(height, width, 4)
+        found = _match_attack_icon_np(a[top:top + h, :, 2::-1], width, h)  # a view, no copy
+        return None if found is None else (found[0], top + found[1])
+    except ImportError:
+        pass  # no numpy: the plain search below
+
+    def pixel(x, y):
+        i = ((top + y) * width + x) * 4
+        return bgra[i + 2], bgra[i + 1], bgra[i]
+
+    found = _match_attack_icon(pixel, width, h)
+    return None if found is None else (found[0], top + found[1])
+
+
+_ATTACK_NP = None  # (sx, sy, ref) arrays of _RETALIATE_SAMPLES, made on first use
+
+
+def _match_attack_icon_np(rgb, w, h):
+    """_match_attack_icon with numpy, on an (h, w, 3) r,g,b array of the search
+    area (uint8 or int16; only the pixels actually looked at are converted):
+    the same glow grid, cells, centres and template comparison, so the same
+    answer - (x, y) in the area, or None."""
+    import numpy as np
+    global _ATTACK_NP
+    if _ATTACK_NP is None:
+        _ATTACK_NP = (np.array([s[0] for s in _RETALIATE_SAMPLES]),
+                      np.array([s[1] for s in _RETALIATE_SAMPLES]),
+                      np.array([s[2] for s in _RETALIATE_SAMPLES], dtype=np.int16))
+    sx, sy, ref = _ATTACK_NP
+    grid = rgb[0:h:4, 0:w:4].astype(np.int16)
+    r, g, b = grid[..., 0], grid[..., 1], grid[..., 2]
+    ys, xs = np.nonzero((r >= 170) & (r - g >= 35) & (np.abs(g - b) <= 22) & (g >= 90))
+    if len(xs) < 6:
+        return None
+    hx, hy = xs * 4, ys * 4
+    cells = {}
+    for key in zip((hx // 48).tolist(), (hy // 48).tolist()):
+        cells[key] = cells.get(key, 0) + 1
+    centres = set()
+    for (cx, cy), count in cells.items():
+        if count < 4:
+            continue
+        mx, my = cx * 48 + 24, cy * 48 + 24
+        ring = (np.abs(hx - mx) <= 48) & (np.abs(hy - my) <= 48)
+        n = int(ring.sum())
+        centres.add((int(hx[ring].sum()) // n // 4 * 4, int(hy[ring].sum()) // n // 4 * 4))
+    offs = np.arange(-10, 11, 2)
+    dy, dx = np.meshgrid(offs, offs, indexing="ij")  # dy outer, dx inner: same tie order
+    best = None
+    for cx, cy in centres:
+        x0, y0 = cx + dx.ravel(), cy + dy.ravel()
+        ok = (x0 >= 16) & (x0 < w - 16) & (y0 >= 16) & (y0 < h - 16)
+        if not ok.any():
+            continue
+        x0, y0 = x0[ok], y0[ok]
+        vals = rgb[y0[:, None] + sy[None, :], x0[:, None] + sx[None, :]].astype(np.int16)  # (n, samples, 3)
+        score = np.abs(vals - ref[None]).sum(axis=(1, 2)) / (3 * len(sx))
+        i = int(np.argmin(score))
+        if best is None or score[i] < best[0]:
+            best = (float(score[i]), int(x0[i]), int(y0[i]))
+    if best is None or best[0] > RETALIATE_MATCH:
+        return None
+    return best[1], best[2]
+
+
+def _match_attack_icon(pixel, w, h):
+    """Where the pink attack icon is in a w x h area read through pixel(x, y)
+    -> (r, g, b): (x, y) in that area, or None. 1) find patches of its pink
+    glow (4-pixel grid), 2) at each patch, compare the picture inside with the
+    saved one, a few pixels around, keep the best."""
     hits = [(x, y) for y in range(0, h, 4) for x in range(0, w, 4) if _is_glow_pink(*pixel(x, y))]
     if len(hits) < 6:
         return None
@@ -2511,7 +3030,7 @@ def find_attack_icon(bgra=None, width=None, hwnd=None):
                     best = (score, x0, y0)
     if best is None or best[0] > RETALIATE_MATCH:
         return None
-    return rx + best[1], ry + best[2]
+    return best[1], best[2]
 
 
 def retaliate_loop(stop_event):
@@ -2626,6 +3145,126 @@ def save_skillbook(class_name, skills):
         json.dump({"class": class_name, "skills": skills}, f, indent=1)
 
 
+# --- World Trading Post sniper: watch the WTP and auto-buy items in range ------
+# A slow foreground loop (like the shop scanner): bring the game to the front,
+# search the open World Trading Post for each watched item, read the listings by
+# OCR, and buy a match whose price is within [min, max] - re-checking the item
+# name and price on the confirm dialog before clicking OK. Gold Coin prices.
+WTP_CFG_PATH = os.path.join(SCRIPT_DIR, "wtp_targets.json")
+WTP_BUYS_PATH = os.path.join(SCRIPT_DIR, "wtp_buys.csv")
+WTP_SLOTS = 5                        # items you can watch at once
+WTP_DEFAULT_INTERVAL = 12.0          # seconds between sweeps
+
+wtp_on = threading.Event()           # set while the sniper is running
+wtp_window_open = threading.Event()  # set while you're typing in the WTP window
+wtp_status = LatestValue()           # one-line status for the window
+wtp_cfg = LatestValue()              # {"targets":[...], "interval":.., "cap":..}
+wtp_spent = LatestValue()            # Gold Coins spent this run
+_wtp_counts = {}                     # item name (lower) -> bought this run
+_wtp_counts_lock = threading.Lock()
+_wtp_log = []                        # recent activity lines for the window list
+_wtp_log_lock = threading.Lock()
+
+
+def _blank_wtp_targets():
+    return [{"category": "", "name": "", "min": 0, "max": 0, "max_qty": 1} for _ in range(WTP_SLOTS)]
+
+
+def load_wtp_cfg():
+    cfg = {"targets": _blank_wtp_targets(), "interval": WTP_DEFAULT_INTERVAL, "cap": 0, "scout": False}
+    try:
+        with open(WTP_CFG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            targets = []
+            for t in (data.get("targets") or [])[:WTP_SLOTS]:
+                targets.append({
+                    "category": str(t.get("category", "") or "").strip(),
+                    "name": str(t.get("name", "")).strip(),
+                    "min": int(t.get("min", 0) or 0),
+                    "max": int(t.get("max", 0) or 0),
+                    "max_qty": max(1, int(t.get("max_qty", 1) or 1)),
+                })
+            while len(targets) < WTP_SLOTS:
+                targets.append({"category": "", "name": "", "min": 0, "max": 0, "max_qty": 1})
+            cfg["targets"] = targets
+            cfg["interval"] = float(data.get("interval", WTP_DEFAULT_INTERVAL) or WTP_DEFAULT_INTERVAL)
+            cfg["cap"] = int(data.get("cap", 0) or 0)
+            cfg["scout"] = bool(data.get("scout", False))
+    except (OSError, ValueError, TypeError):
+        pass
+    return cfg
+
+
+wtp_cfg.set(load_wtp_cfg())
+
+
+def save_wtp_cfg(targets, interval, cap, scout=False):
+    cfg = {"targets": targets, "interval": interval, "cap": cap, "scout": scout}
+    wtp_cfg.set(cfg)
+    try:
+        with open(WTP_CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=1)
+    except OSError as e:
+        print(f"WTP: could not save {WTP_CFG_PATH}: {e}")
+
+
+def wtp_targets_list():
+    return (wtp_cfg.get() or {}).get("targets") or []
+
+
+def _wtp_scout_on():
+    return bool((wtp_cfg.get() or {}).get("scout"))
+
+
+def _wtp_interval():
+    return max(4.0, float((wtp_cfg.get() or {}).get("interval") or WTP_DEFAULT_INTERVAL))
+
+
+def _wtp_cap():
+    return int((wtp_cfg.get() or {}).get("cap") or 0)
+
+
+def _wtp_record(line):
+    with _wtp_log_lock:
+        _wtp_log.append(f"{time.strftime('%H:%M:%S')}  {line}")
+        del _wtp_log[:-200]
+    print(f"WTP: {line}")
+
+
+def wtp_log_lines():
+    with _wtp_log_lock:
+        return list(_wtp_log)
+
+
+def _wtp_reset_run():
+    wtp_spent.set(0)
+    with _wtp_counts_lock:
+        _wtp_counts.clear()
+
+
+def _wtp_bought(name):
+    with _wtp_counts_lock:
+        return _wtp_counts.get(name.lower(), 0)
+
+
+def _wtp_add_bought(name, price):
+    with _wtp_counts_lock:
+        _wtp_counts[name.lower()] = _wtp_counts.get(name.lower(), 0) + 1
+    wtp_spent.set((wtp_spent.get() or 0) + price)
+
+
+def _wtp_write_buy(name, price):
+    new = not os.path.exists(WTP_BUYS_PATH)
+    try:
+        with open(WTP_BUYS_PATH, "a", encoding="utf-8", newline="") as f:
+            if new:
+                f.write("time,item,price_gold_coin\n")
+            f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")},"{name.replace(chr(34), chr(39))}",{price}\n')
+    except OSError as e:
+        print(f"WTP: could not write {WTP_BUYS_PATH}: {e}")
+
+
 def skill_rotation_loop(stop):
     """While 'use skills' is on and a target is up, press the character's skills
     from skills.json on their cooldowns (rule-based, fast). Attack/debuff skills
@@ -2682,13 +3321,18 @@ def learn_skills(class_name, keys, done=None):
     skills.json. Runs the model call on its own thread; `done(skills)` is called
     with the result (or [] on failure) for the UI to refresh."""
     def work():
+        l2_brain = None
         try:
             sys.path.insert(0, os.path.join(SCRIPT_DIR, "tools"))
             import l2_brain
+            l2_brain.ensure_ready()  # Ollama isn't started with the helper any more
             skills = l2_brain.generate_skillbook(class_name, keys)
         except Exception as e:
             print(f"SKILLS: couldn't reach the model ({e}).")
             skills = []
+        finally:
+            if l2_brain is not None:
+                l2_brain.unload_model()  # a one-off job: free the ~8 GB straight away
         if skills:
             save_skillbook(class_name, skills)
             print(f"SKILLS: learned {len(skills)} skills for {class_name} -> skills.json")
@@ -2934,7 +3578,18 @@ def ai_decision_loop(game, radius):
     except Exception as e:
         print(f"AI HUNT: strategy brain unavailable ({e}); it will just hunt where you are.")
         return
-    l2_brain.warm_model()  # load gemma3 so the first decision is fast
+    try:
+        # Ollama isn't started with the helper any more: start it (and wait
+        # for it) and load gemma3 now, so the first decision is fast.
+        l2_brain.ensure_ready()
+        _ai_decide(l2_brain, radius)
+    finally:
+        l2_brain.unload_model()  # free its memory as soon as AI Hunt stops
+        print("AI HUNT: gemma3 unloaded.")
+
+
+def _ai_decide(l2_brain, radius):
+    """AI HUNT's decision loop (see ai_decision_loop)."""
     last_warm = time.monotonic()
     while geowalk_on.is_set() and geowalk_mode.get() == "aihunt":
         reader = _game_reader()
@@ -3138,8 +3793,12 @@ def geowalk_loop(stop_event):
         zone_mode = geowalk_mode.get() == "zone"
         follow_mode = geowalk_mode.get() == "follow"
         aihunt_mode = geowalk_mode.get() == "aihunt"
+        # AUTOPILOT: like AI Hunt (a zone around a centre it is told), but the
+        # centre is the saved farm spot and the autopilot does the vitals.
+        autopilot_mode = geowalk_mode.get() == "autopilot"
         label = ("WALK PATH" if path_mode else "PATROL" if patrolling
                  else "FOLLOW" if follow_mode else "AI HUNT" if aihunt_mode
+                 else "AUTOPILOT" if autopilot_mode
                  else "HUNT ZONE" if zone_mode else "AUTO WALK")
         vitals = LatestValue()
 
@@ -3170,13 +3829,20 @@ def geowalk_loop(stop_event):
             folder=GEOWALK_FOLDER, typing_lock=_typing_lock,
             stops=[(s["x"], s["y"], s.get("z")) for s in walk_spots.get() if s] if patrolling else None,
             path=geowalk_path.get() if path_mode else None,
-            zone_radius=geowalk_zone_radius.get() if (zone_mode or follow_mode or aihunt_mode) else None,
+            zone_radius=(geowalk_zone_radius.get()
+                         if (zone_mode or follow_mode or aihunt_mode or autopilot_mode) else None),
             anchor_cid=follow_anchor.get() if follow_mode else None,
-            center_source=ai_center.get if aihunt_mode else None,
+            center_source=(autopilot_center.get if autopilot_mode
+                           else ai_center.get if aihunt_mode else None),
             wanted_types=wanted_types,
-            wasd=zone_mode or follow_mode or aihunt_mode or patrolling or (path_mode and wasd_steer.is_set()),  # zone/follow/ai/patrol always WASD
+            wasd=(zone_mode or follow_mode or aihunt_mode or autopilot_mode or patrolling
+                  or (path_mode and wasd_steer.is_set())),  # zone/follow/ai/autopilot/patrol always WASD
             fight_pause=pause_for_fights.is_set(), fighting=lambda: bool(current_target.get()),
-            loop=patrolling or path_mode, vitals=vitals.get, record=not path_mode, see=not path_mode,
+            loop=patrolling or path_mode,
+            # The autopilot reads HP / attackers itself (from a background
+            # picture) and decides what to do - the walker just walks.
+            vitals=(lambda: None) if autopilot_mode else vitals.get,
+            record=not path_mode, see=not path_mode,
             target_key=spam_key_vk(hunt_target_key.get() or ""),
             attack_key=spam_key_vk(hunt_attack_key.get() or ""),
             attack_range=hunt_range.get(),
@@ -3184,6 +3850,471 @@ def geowalk_loop(stop_event):
         walker.run()
         geowalk_on.clear()
         geowalk_status.set("")
+
+
+# ---------------------------------------------------------------------------
+# AUTOPILOT: keep one character farming by itself, in the background.
+# The game's own Auto Hunt does the fighting and the geodata walker
+# ("autopilot" walk mode) keeps it inside a radius of a saved spot. This
+# supervisor handles what Auto Hunt can't: dying (wait for a resurrection -
+# e.g. from your healer with PARTY RESS - accept it and start Auto Hunt again;
+# optionally To Village + the My Teleport key after N minutes), leaving when a
+# watched player comes near or a player attacks, and nudging Auto Hunt when
+# nothing has been fought for a while. It reads that game's memory plus one
+# picture of its window every couple of seconds - no OCR or AI in the normal
+# loop - and only posts keys/clicks to the game's window, so it never takes
+# your mouse or focus. One game at a time (it drives the walker). Keep that
+# game's window open (it may be behind others, but not minimized).
+
+AUTOPILOT_CFG_PATH = os.path.join(SCRIPT_DIR, "autopilot.json")
+AUTOPILOT_TICK = 2.0            # seconds between checks
+AUTOPILOT_DEAD_READINGS = 2     # HP empty this many checks in a row = dead
+AUTOPILOT_LAND_WAIT = 60.0      # seconds a teleport / respawn may take to land
+AUTOPILOT_ARRIVED = 4000.0      # within this many units of the spot = there
+AUTOPILOT_ESCAPED = 3000.0      # moved this far by the escape key = it worked
+AUTOPILOT_HUNT_PROBE = 8.0      # seconds to see if Auto Hunt is already fighting
+AUTOPILOT_NUDGE_CHECK = 60.0    # after nudging Auto Hunt: seconds to see it fight
+AUTOPILOT_RESS_LOOK = 3.0       # while dead: seconds between looks for a ress offer
+autopilot_on = threading.Event()        # set while the autopilot runs
+autopilot_window = LatestValue()        # the game window it drives
+autopilot_center = LatestValue()        # (x, y): the walker's zone centre
+autopilot_status = LatestValue()        # one short status line
+autopilot_log = collections.deque(maxlen=40)  # recent events, for its window
+
+AUTOPILOT_DEFAULTS = {
+    "spot": None,               # {"x", "y", "z"}: where to farm
+    "radius": 1200,             # world units the walker keeps to around the spot
+    "hunt_key": "z",            # the game's Auto Hunt on/off key
+    "return_key": "",           # a My Teleport shortcut that takes you to the spot
+    "escape_key": "",           # a shortcut that takes you to safety (Scroll of Escape...)
+    "village_minutes": 0,       # dead this long with no ress: To Village (0 = never, wait)
+    "stuck_minutes": 6,         # nothing fought this long: press the Auto Hunt key
+    "escape_minutes": 10,       # after escaping: rest this long before going back
+    "escape_on_watched": True,  # leave when a watched (Radar) player comes near
+    "escape_on_attack": True,   # leave when a player attacks (the attack icon)
+}
+
+
+def load_autopilot_cfg():
+    cfg = dict(AUTOPILOT_DEFAULTS)
+    try:
+        with open(AUTOPILOT_CFG_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            cfg.update({k: v for k, v in saved.items() if k in AUTOPILOT_DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_autopilot_cfg(cfg):
+    with open(AUTOPILOT_CFG_PATH, "w", encoding="utf-8") as f:
+        json.dump({k: cfg.get(k, v) for k, v in AUTOPILOT_DEFAULTS.items()}, f, indent=1)
+
+
+def _autopilot_owns(hwnd):
+    """True while the autopilot drives this game - it handles that game's
+    resurrections itself, so A. RESS / PARTY RESS leave its OK and Z alone."""
+    return autopilot_on.is_set() and hwnd == autopilot_window.get()
+
+
+def _ap_note(text):
+    """An autopilot event: the status line, its window's log and the helper log."""
+    autopilot_status.set(text)
+    autopilot_log.append(f"{time.strftime('%H:%M:%S')} {text}")
+    print(f"AUTOPILOT: {text}")
+
+
+def _ap_dist(pos, center):
+    return ((pos[0] - center[0]) ** 2 + (pos[1] - center[1]) ** 2) ** 0.5
+
+
+def _ap_position(reader):
+    """(x, y, z) of the character from memory, or None."""
+    try:
+        loc = reader.location()
+        return (float(loc[0]), float(loc[1]), float(loc[2])) if loc else None
+    except Exception:
+        return None
+
+
+def _ap_picture_vitals(hwnd):
+    """(own HP 0..1 or None, a player attacking?) from one picture of the game
+    window, asked of Windows - so it works with the game behind other windows.
+    (None, False) when there's no picture (minimized) or no status window."""
+    try:
+        shot = window_picture(hwnd)
+    except Exception:
+        shot = None
+    if shot is None:
+        return None, False
+    w, h, bgra = shot
+    try:
+        hp = _ap_own_hp(bgra, w, h)
+    except Exception:
+        hp = None
+    try:
+        attacked = attack_icon_in_picture(bgra, w, h) is not None
+    except Exception:
+        attacked = False
+    return hp, attacked
+
+
+_ap_status_at = None    # (width, height, lx, ly): where the status window was found
+_ap_status_found = 0.0  # time.monotonic() of that search
+
+
+def _ap_own_hp(bgra, w, h):
+    """Own HP like _own_hp_in_picture, but remembering where the status window
+    is, so most checks read just the bar (the full search is ~40 ms, the bar
+    well under 1 ms). Searches again every minute, when the picture size
+    changes, and before trusting an empty bar - so a moved window can't fake
+    a death."""
+    global _ap_status_at, _ap_status_found
+    now = time.monotonic()
+
+    def search():
+        global _ap_status_at, _ap_status_found
+        found = find_status_labels(w, h, bgra)
+        _ap_status_found = now
+        _ap_status_at = (w, h, *found[0]) if found else None
+
+    if _ap_status_at is None or _ap_status_at[:2] != (w, h) or now - _ap_status_found > 60:
+        search()
+    if _ap_status_at is None:
+        return None
+    hp = _hp_bar_at(bgra, w, h, *_ap_status_at[2:])
+    if hp is not None and hp <= 0.01 and _ap_status_found != now:
+        search()  # empty: confirm with a fresh search before believing it
+        if _ap_status_at is None:
+            return None
+        hp = _hp_bar_at(bgra, w, h, *_ap_status_at[2:])
+    return hp
+
+
+def _ap_watched_near(reader):
+    """Name of a watched (Radar) player within the warn distance, or None."""
+    if not watched_players:
+        return None
+    try:
+        radius = watch_warn_dist.get() or WATCH_WARN_DEFAULT
+        for _d, info in reader.players_near(radius=radius):
+            name = watched_players.get(str(info.get("cid")))
+            if name:
+                return name
+    except Exception:
+        pass
+    return None
+
+
+def _ap_has_target(reader):
+    try:
+        return bool(reader.has_target())
+    except Exception:
+        return False
+
+
+def _ap_press(hwnd, vk):
+    """Tap a key in the game's window (posted - no focus or mouse needed)."""
+    if vk is not None:
+        post_keys([(hwnd, vk)])
+
+
+def _ap_walk(hwnd, center, radius):
+    """Start the geodata walker in AUTOPILOT mode on this game (or re-point it):
+    it roams within `radius` of `center`, pausing while Auto Hunt fights."""
+    autopilot_center.set((float(center[0]), float(center[1])))
+    if geowalk_on.is_set() and geowalk_mode.get() == "autopilot" and geowalk_window.get() == hwnd:
+        return
+    if geowalk_on.is_set():  # another walk is on: let it finish handing over
+        geowalk_on.clear()
+        time.sleep(1.0)
+    roam_on.clear()
+    autowalk_on.clear()  # they all walk with the same keys
+    clicker_state.pause()
+    geowalk_zone_radius.set(float(radius))
+    geowalk_window.set(hwnd)
+    geowalk_mode.set("autopilot")
+    geowalk_on.set()
+
+
+def _ap_stop_walk():
+    if geowalk_on.is_set() and geowalk_mode.get() == "autopilot":
+        geowalk_on.clear()
+
+
+_ap_ocr = None
+
+
+def _ap_click_village(hwnd):
+    """Dead: find the death window's "To Village" button in a picture of the
+    game (OCR, only now - not in the normal loop) and click it there. True if
+    clicked. If it isn't found, the text on screen goes to the log, so the
+    keyword can be tuned to what the client really shows."""
+    global _ap_ocr
+    shot = window_picture(hwnd)
+    if shot is None:
+        return False
+    w, h, bgra = shot
+    try:
+        if _ap_ocr is None:
+            _ap_ocr = create_ocr_engine()
+        lines = asyncio.run(ocr_boxes(_ap_ocr, w, h, bgra))
+    except Exception as e:
+        print(f"AUTOPILOT: couldn't read the death window ({e}).")
+        return False
+    hit = next((ln for ln in lines if "village" in compact(ln[0])), None)
+    if hit is None:
+        print("AUTOPILOT: no 'village' button seen. Text on screen: "
+              + " | ".join(ln[0] for ln in lines[:40]))
+        return False
+    _, x0, y0, x1, y1 = hit
+    post_click(hwnd, (x0 + x1) // 2, (y0 + y1) // 2)
+    return True
+
+
+def _ap_ress_offer(hwnd):
+    """Where the OK of a resurrection offer is in the game's picture (the same
+    background check A. RESS uses: OCR of just the dialog area), or None."""
+    global _ap_ocr
+    try:
+        if _ap_ocr is None:
+            _ap_ocr = create_ocr_engine()
+        return asyncio.run(_background_ress_ok(_ap_ocr, hwnd))
+    except Exception as e:
+        print(f"AUTOPILOT: couldn't look for a resurrection offer ({e}).")
+        return None
+
+
+def _ap_start_hunting(hwnd, reader, hunt_vk, center, radius, alive):
+    """Walk the zone and make sure Auto Hunt is on. Its key toggles, so first
+    give it a few seconds: if a target comes up, it's already hunting."""
+    _ap_walk(hwnd, center, radius)
+    end = time.monotonic() + AUTOPILOT_HUNT_PROBE
+    while alive() and time.monotonic() < end:
+        if _ap_has_target(reader):
+            return "was already on"
+        time.sleep(0.5)
+    _ap_press(hwnd, hunt_vk)
+    return "switched on"
+
+
+def _ap_wait_until(cond, seconds, alive):
+    end = time.monotonic() + seconds
+    while alive() and time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def autopilot_loop(stop_event):
+    """Runs the AUTOPILOT supervisor while it's on (see the notes above)."""
+    while not stop_event.is_set():
+        if not autopilot_on.wait(1.0):
+            continue
+        try:
+            reason = _autopilot_run(stop_event)
+        except Exception as e:
+            reason = f"stopped by an error ({type(e).__name__}: {e})"
+        _ap_stop_walk()
+        autopilot_on.clear()
+        _ap_note(f"off - {reason}")
+
+
+def _autopilot_run(stop_event):
+    """The supervisor's state machine. Returns why it stopped."""
+    hwnd = autopilot_window.get()
+    cfg = load_autopilot_cfg()
+    spot = cfg.get("spot")
+    if not spot:
+        return "no farm spot saved (stand there and press Save spot)"
+    if hwnd not in game_windows():
+        return "the game window is gone"
+    reader = _mem_reader_for(_window_pid(hwnd))
+    if reader is None:
+        return "can't read the game's memory (run the helper as administrator)"
+    hunt_vk = spam_key_vk(str(cfg.get("hunt_key") or ""))
+    return_vk = spam_key_vk(str(cfg.get("return_key") or ""))
+    escape_vk = spam_key_vk(str(cfg.get("escape_key") or ""))
+    if hunt_vk is None:
+        return "set the Auto Hunt key (e.g. z)"
+    center = (float(spot["x"]), float(spot["y"]))
+    radius = max(200.0, float(cfg.get("radius") or 1200))
+    stuck_secs = max(60.0, float(cfg.get("stuck_minutes") or 6) * 60)
+
+    def alive():
+        return autopilot_on.is_set() and not stop_event.is_set() and hwnd in game_windows()
+
+    def nap(seconds):
+        end = time.monotonic() + seconds
+        while alive() and time.monotonic() < end:
+            time.sleep(0.25)
+
+    def at_spot():
+        p = _ap_position(reader)
+        return p is not None and _ap_dist(p, center) <= AUTOPILOT_ARRIVED
+
+    state, empty, kills, tries = "start", 0, 0, 0
+    last_fight = time.monotonic()
+    last_corpse = None
+    nudged_at = 0.0
+    last_warn = 0.0
+    died_at = town_at = rest_until = ress_look = 0.0
+    _ap_note(f"on - farming within {radius:.0f} of ({center[0]:.0f}, {center[1]:.0f})")
+    while alive():
+        pos = _ap_position(reader)
+        hp, attacked = _ap_picture_vitals(hwnd)
+        if hp is not None:  # an unreadable bar (loading, a menu over it) changes nothing
+            empty = empty + 1 if hp <= 0.01 else 0
+        now = time.monotonic()
+
+        if state == "start":  # get to the spot, then hunt
+            if pos is not None and _ap_dist(pos, center) > AUTOPILOT_ARRIVED:
+                state = "return"
+                continue
+            how = _ap_start_hunting(hwnd, reader, hunt_vk, center, radius, alive)
+            _ap_note(f"hunting (Auto Hunt {how})")
+            state, last_fight, nudged_at = "hunt", time.monotonic(), 0.0
+            continue
+
+        if state == "hunt":
+            if empty >= AUTOPILOT_DEAD_READINGS:
+                _ap_stop_walk()
+                died_at, ress_look, tries = now, 0.0, 0
+                _ap_note(f"died ({kills} kills this run) - waiting for a resurrection")
+                state = "dead"
+                continue
+            danger = None
+            if cfg.get("escape_on_watched"):
+                who = _ap_watched_near(reader)
+                if who:
+                    danger = f"{who} (watched) is near"
+            if not danger and cfg.get("escape_on_attack") and attacked:
+                danger = "a player is attacking"
+            if danger:
+                if escape_vk is not None:
+                    _ap_stop_walk()
+                    _ap_note(f"{danger} - escaping")
+                    state, tries = "escape", 0
+                    continue
+                if now - last_warn > 30:
+                    last_warn = now
+                    _ap_note(f"{danger} - no Escape key set, staying")
+            if not geowalk_on.is_set():  # the walker was stopped: put it back
+                _ap_walk(hwnd, center, radius)
+            fighting = _ap_has_target(reader)
+            if fighting:
+                last_fight = now
+                if nudged_at:
+                    nudged_at = 0.0
+                    _ap_note("Auto Hunt is fighting again")
+            try:  # a kill = the target at 0 HP; each corpse counted once
+                t = reader.target()
+                if t and t != last_corpse and reader.target_dead():
+                    kills, last_corpse = kills + 1, t
+            except Exception:
+                pass
+            if nudged_at and now - nudged_at > AUTOPILOT_NUDGE_CHECK:
+                # The nudge didn't bring a fight: it was on and there's simply
+                # nothing here - press again so it's left on, and walk on.
+                _ap_press(hwnd, hunt_vk)
+                nudged_at, last_fight = 0.0, now
+                _ap_note("nothing to fight nearby - Auto Hunt left on, walking on")
+            elif not nudged_at and now - last_fight > stuck_secs:
+                _ap_press(hwnd, hunt_vk)
+                nudged_at = now
+                _ap_note(f"nothing fought for {stuck_secs / 60:.0f} min - pressed the Auto Hunt key")
+            hp_text = "?" if hp is None else f"{hp * 100:.0f}%"
+            autopilot_status.set(f"hunting - {kills} kills - HP {hp_text}")
+            nap(AUTOPILOT_TICK)
+            continue
+
+        if state == "dead":
+            if hp is not None and hp > 0.05:
+                _ap_note("resurrected - starting Auto Hunt again")
+                state = "start"  # Auto Hunt is off after a death: start presses its key
+                continue
+            if now - ress_look >= AUTOPILOT_RESS_LOOK:
+                ress_look = now
+                ok = _ap_ress_offer(hwnd)
+                if ok:
+                    post_click(hwnd, *ok)
+                    _ap_note("resurrection offered - pressed OK")
+                    nap(3.0)  # let it stand up before reading the HP again
+                    continue
+            village = float(cfg.get("village_minutes") or 0)
+            if village > 0 and now - died_at >= village * 60:  # optional fallback
+                if _ap_click_village(hwnd):
+                    _ap_note(f"no resurrection in {village:.0f} min - pressed To Village")
+                    town_at, tries = time.monotonic(), 0
+                    state = "town"
+                    continue
+                tries += 1
+                if tries >= 3:
+                    return "dead, and couldn't find the To Village button (its text is in the log)"
+            autopilot_status.set(f"dead - waiting for a resurrection ({(now - died_at) / 60:.0f} min)")
+            nap(AUTOPILOT_TICK)
+            continue
+
+        if state == "town":  # respawning in town
+            if hp is not None and hp > 0.05 and now - town_at > 10:
+                state, tries = "return", 0
+                continue
+            if now - town_at > 120:
+                return "didn't come back to life in town"
+            autopilot_status.set("respawning in town...")
+            nap(AUTOPILOT_TICK)
+            continue
+
+        if state == "return":  # back to the spot with the My Teleport key
+            if pos is not None and _ap_dist(pos, center) <= AUTOPILOT_ARRIVED:
+                state = "start"
+                continue
+            if return_vk is None:
+                return "away from the spot and no My Teleport key set"
+            tries += 1
+            if tries > 3:
+                return "the My Teleport key didn't bring me back to the spot"
+            _ap_note("teleporting back to the spot (My Teleport key)")
+            _ap_press(hwnd, return_vk)
+            if _ap_wait_until(at_spot, AUTOPILOT_LAND_WAIT, alive):
+                tries = 0
+                nap(5.0)  # let the area load before walking
+                state = "start"
+            continue
+
+        if state == "escape":
+            before = pos
+            if _ap_has_target(reader):  # Auto Hunt fighting would cancel the cast
+                _ap_press(hwnd, hunt_vk)
+                time.sleep(0.5)
+            _ap_press(hwnd, escape_vk)
+
+            def gone():
+                p = _ap_position(reader)
+                return p is not None and before is not None and _ap_dist(p, before) > AUTOPILOT_ESCAPED
+
+            if not _ap_wait_until(gone, AUTOPILOT_LAND_WAIT, alive):
+                tries += 1
+                if tries >= 2:
+                    return "the escape key didn't take me away"
+                continue
+            minutes = float(cfg.get("escape_minutes") or 10)
+            _ap_note(f"escaped - resting {minutes:.0f} min before going back")
+            rest_until, tries = time.monotonic() + minutes * 60, 0
+            state = "rest"
+            continue
+
+        if state == "rest":
+            if now >= rest_until:
+                state = "return"
+                continue
+            autopilot_status.set(f"resting - back in {(rest_until - now) / 60:.0f} min")
+            nap(AUTOPILOT_TICK)
+            continue
+    return "helper closing" if stop_event.is_set() else (
+        "turned off" if not autopilot_on.is_set() else "the game window is gone")
 
 
 def _roam_can_move():
@@ -4027,6 +5158,628 @@ def start_scan(search):
     threading.Thread(target=_scan_thread, args=(search,), name="scan-shops", daemon=True).start()
 
 
+# --- World Trading Post sniper worker ----------------------------------------
+class _WtpAbort(Exception):
+    pass
+
+
+_wtp_expected = [None]   # where the sniper last left the pointer (grab detection)
+
+
+def _wtp_guard():
+    if not wtp_on.is_set():
+        raise _WtpAbort("switched off")
+    if scan_running.is_set():
+        raise _WtpAbort("a shop scan is running")
+    if _wtp_expected[0]:
+        x, y = cursor_pos()
+        if abs(x - _wtp_expected[0][0]) > 30 or abs(y - _wtp_expected[0][1]) > 30:
+            raise _WtpAbort("you moved the mouse")
+
+
+def _wtp_click(x, y):
+    _wtp_guard()
+    click(int(x), int(y))
+    _wtp_expected[0] = (int(x), int(y))
+    time.sleep(0.12)
+
+
+def _wtp_move(x, y):
+    _wtp_guard()
+    move_mouse(int(x), int(y))
+    _wtp_expected[0] = (int(x), int(y))
+
+
+def _cx(box):   # box = (text, x0, y0, x1, y1)
+    return (box[1] + box[3]) // 2
+
+
+def _cy(box):
+    return (box[2] + box[4]) // 2
+
+
+def _wtp_find(lines, needle, exact=False):
+    key = compact(needle)
+    for ln in lines:
+        c = compact(ln[0])
+        if (c == key) if exact else (key in c):
+            return ln
+    return None
+
+
+def _wtp_dlabel(lines, needle):
+    """A label inside the confirm dialog (left column, middle of the screen),
+    so we don't match the same word on the listing behind it."""
+    key = compact(needle)
+    for ln in lines:
+        if compact(ln[0]) == key and 740 <= ln[1] <= 900 and 420 <= ln[2] <= 650:
+            return ln
+    return None
+
+
+def _wtp_is_open(lines):
+    return _wtp_find(lines, "worldtradingpost") is not None or _wtp_find(lines, "tradingpost") is not None
+
+
+def _wtp_price_of(text):
+    m = re.match(r"\s*([\d,]+)", text)
+    return int(m.group(1).replace(",", "")) if m else None
+
+
+def _wtp_int(text):
+    digits = re.sub(r"[^\d]", "", text or "")
+    return int(digits) if digits else None
+
+
+# The category tabs in order, left to right, as compact names.
+WTP_TAB_ORDER = ["adena", "equip", "artifact", "enchantscroll", "supplies", "misc"]
+
+
+def _wtp_tab_index(name):
+    """Index of a category in the tab row, matching loosely (OCR / trailing dot)."""
+    c = compact(name)
+    for i, tab in enumerate(WTP_TAB_ORDER):
+        if c and (c in tab or tab in c):
+            return i
+    return None
+
+
+def _wtp_tab_point(lines, category):
+    """Screen (x, y) to click for a category tab. Uses the tab's own label when
+    OCR reads it; otherwise interpolates its x from the other tabs that were
+    read, since the tabs sit evenly spaced in a fixed order (inactive tabs are
+    dim and OCR them unreliably)."""
+    want = _wtp_tab_index(category)
+    if want is None:
+        return None
+    known = []  # (index, x_center, y_center) of every tab label we can read
+    for ln in lines:
+        if 330 <= _cy(ln) <= 382 and ln[1] > 500:
+            i = _wtp_tab_index(ln[0])
+            if i is not None:
+                known.append((i, _cx(ln), _cy(ln)))
+    for i, cx, cy in known:
+        if i == want:
+            return (cx, cy)          # read the wanted tab directly
+    if len(known) < 2:
+        return None
+    # Linear fit x = a*index + b from the readable tabs, then evaluate at `want`.
+    n = len(known)
+    idxs = [k[0] for k in known]
+    xs = [k[1] for k in known]
+    mean_i, mean_x = sum(idxs) / n, sum(xs) / n
+    denom = sum((i - mean_i) ** 2 for i in idxs)
+    if denom == 0:
+        return None
+    a = sum((idxs[k] - mean_i) * (xs[k] - mean_x) for k in range(n)) / denom
+    b = mean_x - a * mean_i
+    y = sum(k[2] for k in known) // n
+    return (int(round(a * want + b)), int(y))
+
+
+def _wtp_rows(lines):
+    """[{name, total, qty, y}] for the listing rows now on screen, from the
+    full-screen OCR. total/qty may be None when the thin digits don't read
+    (small numbers like '11' are often dropped); the caller re-reads the cells
+    of the rows it cares about, zoomed."""
+    total_h = _wtp_find(lines, "totalprice")
+    if not total_h:
+        return []
+    header_y, price_x0 = total_h[4], total_h[1]
+    rows = []
+    for nm in lines:
+        if nm[2] <= header_y or not (470 <= nm[1] <= 790) or len(compact(nm[0])) < 3:
+            continue
+        ny = _cy(nm)
+        total = qty = None
+        for ln in lines:
+            if abs(_cy(ln) - ny) > 14:
+                continue
+            if (price_x0 - 60) <= ln[1] <= (price_x0 + 170):
+                p = _wtp_price_of(ln[0])
+                if p is not None:
+                    total = p
+            elif 820 <= ln[1] <= 985:
+                q = _wtp_int(ln[0])
+                if q is not None:
+                    qty = q
+        rows.append({"name": nm[0].strip(), "total": total, "qty": qty, "y": ny})
+    return rows
+
+
+async def _wtp_total_price(engine, y):
+    """Re-read the Total Price cell for the row at y, enlarged and whitened, so
+    thin numbers the full-screen OCR dropped (e.g. '11') are read. Gold Coins
+    as a whole number, or None."""
+    try:
+        got = await ocr_region(engine, 1000, y - 15, 135, 30, scale=3, whiten_text=True)
+    except Exception:
+        return None
+    for ln in sorted(got, key=lambda b: b[1]):
+        p = _wtp_price_of(ln[0])
+        if p is not None:
+            return p
+    return None
+
+
+def _wtp_crop_png(shot, lines):
+    """PNG of just the listing table (column headers + rows) for the vision
+    model, so the small text isn't lost to downscaling of the whole screen."""
+    w, h, bgra = shot
+    total_h = _wtp_find(lines, "totalprice")
+    y0 = max(0, (total_h[2] - 6) if total_h else 414)
+    x0, x1 = 485, min(w, 1320)
+    y1 = min(h, y0 + 12 * 48)
+    cw, ch = x1 - x0, y1 - y0
+    stride = cw * 4
+    out = bytearray(ch * stride)
+    for row in range(ch):
+        src = ((y0 + row) * w + x0) * 4
+        out[row * stride:(row + 1) * stride] = bgra[src:src + stride]
+    return encode_png(cw, ch, bytes(out))
+
+
+def _wtp_vision_rows(shot, lines):
+    """Ask gemma3 (vision) to read the listing table. [] if it can't (model
+    not up, timeout), so the caller falls back to zoomed-cell OCR."""
+    try:
+        png = _wtp_crop_png(shot, lines)
+    except Exception:
+        return []
+    return l2_brain.read_wtp_rows(png)
+
+
+def _wtp_vis_unit(g):
+    """Unit price of a vision row: its own unit, else total / quantity."""
+    if g.get("unit") is not None:
+        return g["unit"]
+    if g.get("total") is not None:
+        return g["total"] / max(1, g.get("qty") or 1)
+    return None
+
+
+def _wtp_match(ocr_rows, vis_rows, target, lo, hi):
+    """Pair the name-matching rows OCR found (for their on-screen click
+    positions) with the vision model's prices, top-to-bottom, and keep the ones
+    whose unit price is in [lo, hi]. Cheapest first."""
+    vis = [g for g in vis_rows if name_matches(g["name"], target["name"])]
+    out = []
+    for r, g in zip(ocr_rows, vis):
+        unit = _wtp_vis_unit(g)
+        if unit is not None and lo <= unit <= hi:
+            out.append({"name": r["name"], "y": r["y"], "unit": unit,
+                        "total": g.get("total"), "qty": g.get("qty") or 1})
+    out.sort(key=lambda c: c["unit"])
+    return out
+
+
+async def _wtp_select_tab(engine, category):
+    """Click the category tab (Misc, Equip, …) for the next item, if one is set."""
+    if not category:
+        return
+    _shot, lines = await _read_screen(engine)
+    pt = _wtp_tab_point(lines, category)
+    if pt:
+        _wtp_click(*pt)                 # first click brings the game forward
+        time.sleep(0.12)
+        _wtp_click(*pt)                 # second click reliably selects the tab
+        await asyncio.sleep(0.6)
+    else:
+        _wtp_record(f"tab {category!r} not found - using the current tab")
+
+
+async def _wtp_sort_cheapest(engine):
+    """Click the Unit Price column header so the cheapest listings sort to the
+    top, where they're on screen (the sniper reads only visible rows, so an
+    unsorted list hides cheaper listings further down). Flips to ascending if
+    the first click sorted high-to-low."""
+    for _ in range(2):
+        _shot, lines = await _read_screen(engine)
+        uh = _wtp_find(lines, "unitprice")
+        if not uh:
+            return
+        _wtp_click(_cx(uh), _cy(uh))
+        await asyncio.sleep(0.7)
+        _shot, lines = await _read_screen(engine)
+        rows = sorted([r for r in _wtp_rows(lines) if r["total"] is not None], key=lambda r: r["y"])
+        if len(rows) < 2:
+            return
+        qt = await _wtp_quantity(engine, rows[0]["y"])
+        qb = await _wtp_quantity(engine, rows[-1]["y"])
+        if rows[0]["total"] / max(1, qt) <= rows[-1]["total"] / max(1, qb):
+            return   # ascending: cheapest on top
+        # otherwise it's high-to-low; loop clicks the header again to flip it
+
+
+async def _wtp_search(engine, name):
+    """Type an item name into the Search box and press Search."""
+    _shot, lines = await _read_screen(engine)
+    btn = _wtp_find(lines, "search", exact=True)
+    if not btn:
+        raise _WtpAbort("can't find the Search button")
+    cy = _cy(btn)
+    field_x = btn[1] - 200
+    _wtp_click(field_x, cy)           # first click brings the game forward / positions
+    time.sleep(0.12)
+    _wtp_click(field_x, cy)           # second click reliably focuses the search field
+    time.sleep(0.15)
+    press_key(0x23)                   # End
+    for _ in range(30):
+        press_key(0x08)               # Backspace - clear whatever was there
+    type_text(name)
+    time.sleep(0.1)
+    _wtp_click(_cx(btn), cy)          # Search
+    await asyncio.sleep(1.0)          # let the results load
+
+
+async def _wtp_read_value(engine, lines, label_key):
+    """Read the number to the right of a dialog label (Total Price / Gold
+    Coins), enlarged and whitened. None if it can't be read."""
+    label = _wtp_dlabel(lines, label_key)
+    if not label:
+        return None
+    try:
+        got = await ocr_region(engine, label[3] + 8, label[2] - 8, 360,
+                               (label[4] - label[2]) + 16, scale=2, whiten_text=True)
+    except Exception:
+        return None
+    for ln in got:
+        v = _wtp_price_of(ln[0])
+        if v is not None:
+            return v
+    return None
+
+
+async def _wtp_quantity(engine, y):
+    """Read the Quantity cell for the row centred at y (a plain integer),
+    enlarged and whitened. The game's Unit Price = Total Price / Quantity, and
+    this reads far more reliably than that tiny decimal column. Defaults to 1."""
+    try:
+        got = await ocr_region(engine, 815, y - 15, 170, 30, scale=3, whiten_text=True)
+    except Exception:
+        return 1
+    for ln in sorted(got, key=lambda b: b[1]):
+        n = _wtp_int(ln[0])
+        if n and n > 0:
+            return n
+    return 1
+
+
+def _wtp_cancel(prompt):
+    try:
+        _wtp_click(prompt[3] - 42, prompt[4] + 28)
+    except _WtpAbort:
+        pass
+
+
+async def _wtp_buy(engine, row, target, cart_x):
+    """Click a row's Purchase cart, then confirm only if the dialog still shows
+    the right item, the unit price is in range, and there are enough Gold Coins.
+    unit price = total / quantity."""
+    name, y, qty = row["name"], row["y"], row["qty"]
+    _wtp_click(cart_x, y)
+    await asyncio.sleep(0.7)
+    _shot, lines = await _read_screen(engine)
+    prompt = _wtp_find(lines, "continue") or _wtp_find(lines, "purchasetheitems")
+    if not prompt:
+        _wtp_record(f"{name}: buy dialog didn't open - skipped")
+        return
+    # The item the dialog is actually about (between "Item Information" and "Total Price").
+    info, tot = _wtp_dlabel(lines, "iteminformation"), _wtp_dlabel(lines, "totalprice")
+    dlg_name = ""
+    if info and tot:
+        between = sorted((ln for ln in lines if info[4] < ln[2] < tot[2]
+                          and ln[1] > 760 and len(compact(ln[0])) >= 3), key=lambda ln: ln[2])
+        if between:
+            dlg_name = between[0][0].strip()
+    if dlg_name and not name_matches(dlg_name, target["name"]):
+        _wtp_cancel(prompt)
+        _wtp_record(f"safety: dialog shows {dlg_name!r}, wanted {target['name']!r} - cancelled")
+        return
+    dlg_total = await _wtp_read_value(engine, lines, "totalprice")
+    exp_total = row.get("total")
+    # The listing can shift between reading it and clicking: make sure the
+    # dialog is for the same price we decided to buy at.
+    if dlg_total is not None and exp_total and abs(dlg_total - exp_total) > max(1, 0.05 * exp_total):
+        _wtp_cancel(prompt)
+        _wtp_record(f"{name}: listing changed (dialog total {dlg_total} vs {exp_total}) - cancelled")
+        return
+    unit = row.get("unit")
+    lo = target.get("min", 0) or 0
+    hi = target.get("max", 0) or 0
+    hi = hi if hi > 0 else 10 ** 12
+    if unit is not None and not (lo <= unit <= hi):
+        _wtp_cancel(prompt)
+        _wtp_record(f"{name}: unit {unit:.2f} out of range - cancelled")
+        return
+    total = dlg_total if dlg_total is not None else exp_total
+    if total is None:
+        _wtp_cancel(prompt)
+        _wtp_record(f"{name}: couldn't read the dialog price - cancelled")
+        return
+    balance = await _wtp_read_value(engine, lines, "goldcoins")
+    if balance is not None and balance < total:
+        _wtp_cancel(prompt)
+        _wtp_record(f"{name}: not enough Gold Coins ({balance}/{total}) - cancelled")
+        wtp_status.set(f"Short on Gold Coins ({balance}); still watching")
+        return
+    _wtp_click(prompt[1] + 36, prompt[4] + 28)   # OK
+    await asyncio.sleep(0.7)
+    _wtp_add_bought(name, total)
+    _wtp_write_buy(name, total)
+    _wtp_record(f"BOUGHT {name} x{qty} for {total} Gold Coin (unit {unit:.2f}, spent {wtp_spent.get()})")
+    wtp_status.set(f"BOUGHT {name} for {total}")
+
+
+async def _wtp_sweep(engine):
+    """One pass over every watched item on the open World Trading Post."""
+    game = game_hwnd()
+    if not game or game not in game_windows():
+        wtp_status.set("No game window to work on")
+        return
+    activate_window(game)
+    await asyncio.sleep(0.3)
+    _shot, lines = await _read_screen(engine)
+    if not _wtp_is_open(lines):
+        wtp_status.set("Open the World Trading Post on the active game")
+        return
+    # A real click on the window title brings the game to the front and gives it
+    # keyboard focus (SetForegroundWindow alone is blocked from a background
+    # thread), so the typing into Search actually lands. The title is harmless.
+    title = _wtp_find(lines, "worldtradingpost") or _wtp_find(lines, "tradingpost")
+    if title:
+        _wtp_click(_cx(title), _cy(title))
+        await asyncio.sleep(0.4)
+        _shot, lines = await _read_screen(engine)
+    purchase = _wtp_find(lines, "purchase")
+    cart_x = _cx(purchase) if purchase else 1386
+    targets = [t for t in wtp_targets_list() if t.get("name")]
+    if not targets:
+        wtp_status.set("Add at least one item")
+        wtp_on.clear()
+        return
+    cap = _wtp_cap()
+    for t in targets:
+        _wtp_guard()
+        if _wtp_bought(t["name"]) >= max(1, t.get("max_qty", 1)):
+            continue
+        wtp_status.set(f"Looking for {t['name']}…")
+        await _wtp_select_tab(engine, t.get("category", ""))
+        await _wtp_search(engine, t["name"])
+        await _wtp_sort_cheapest(engine)
+        _shot, lines = await _read_screen(engine)
+        cart = _wtp_find(lines, "purchase")
+        cart_x = _cx(cart) if cart else cart_x
+        lo = t.get("min", 0) or 0
+        hi = t.get("max", 0) or 0
+        hi = hi if hi > 0 else 10 ** 12
+        # OCR finds the rows and their on-screen positions (names read well).
+        # Re-read each matching row's Total Price and Quantity cells MAGNIFIED,
+        # where thin numbers like 11 read reliably (the full-screen pass drops
+        # them). Unit price = total / quantity.
+        named = sorted([r for r in _wtp_rows(lines) if name_matches(r["name"], t["name"])],
+                       key=lambda r: r["y"])
+        for r in named:
+            tot = await _wtp_total_price(engine, r["y"])
+            if tot is not None:
+                r["total"] = tot
+            r["qty"] = await _wtp_quantity(engine, r["y"])
+        usable = [r for r in named if r.get("total")]
+        for r in usable:
+            r["unit"] = r["total"] / max(1, r["qty"])
+        matches = sorted([r for r in usable if lo <= r["unit"] <= hi], key=lambda r: r["unit"])
+        if not matches:
+            msg = f"{t['name']}: none ≤ {hi if hi < 10 ** 12 else '∞'} unit"
+            if usable:
+                b = min(usable, key=lambda r: r["unit"])
+                msg += f" (cheapest {b['total']}/{b['qty']} = unit {b['unit']:.2f})"
+            _wtp_record(msg)
+            continue
+        best = matches[0]
+        if cap and (wtp_spent.get() or 0) + (best.get("total") or 0) > cap:
+            _wtp_record(f"spend cap {cap} reached - stopping")
+            wtp_status.set(f"Spend cap {cap} reached")
+            wtp_on.clear()
+            return
+        await _wtp_buy(engine, best, t, cart_x)
+    if wtp_on.is_set():
+        wtp_status.set(f"Watching {len(targets)} item(s)…  spent {wtp_spent.get() or 0}")
+
+
+WTP_TABS = ("Adena", "Equip", "Artifact", "Enchant Scroll", "Supplies", "Misc")
+WTP_SCOUT_PAGES = 12   # safety cap on scroll pages (and buys) per tab
+
+
+def _wtp_scroll_down(ticks=3):
+    """Scroll the listing down by turning the wheel over it."""
+    _wtp_move(900, 650)
+    time.sleep(0.1)
+    for _ in range(ticks):
+        inp = INPUT(type=INPUT_MOUSE)
+        inp.u.mi = MOUSEINPUT(0, 0, ctypes.c_ulong((-120) & 0xFFFFFFFF), MOUSEEVENTF_WHEEL, 0, 0)
+        send_inputs([inp])
+        time.sleep(0.05)
+
+
+async def _wtp_refresh(engine):
+    """Click the Refresh button, if present, to reload the current tab's list."""
+    _shot, lines = await _read_screen(engine)
+    btn = _wtp_find(lines, "refresh")
+    if btn:
+        _wtp_click(_cx(btn), _cy(btn))
+        await asyncio.sleep(0.8)
+
+
+async def _wtp_clear_search(engine):
+    """Empty the Search box so the whole tab list shows."""
+    _shot, lines = await _read_screen(engine)
+    btn = _wtp_find(lines, "search", exact=True)
+    if not btn:
+        return
+    cy = _cy(btn)
+    _wtp_click(btn[1] - 200, cy)
+    time.sleep(0.12)
+    press_key(0x23)          # End
+    for _ in range(30):
+        press_key(0x08)      # Backspace
+    _wtp_click(_cx(btn), cy)  # Search with an empty box = full list
+    await asyncio.sleep(0.8)
+
+
+def _wtp_list_signature(rows):
+    """A fingerprint of the visible rows, to tell when scrolling stopped."""
+    return tuple((compact(r["name"]), r["total"]) for r in sorted(rows, key=lambda r: r["y"]))
+
+
+async def _wtp_scout_page(engine, items, cap):
+    """Price and buy the first matching row on the current view. Returns 'cap'
+    if the spend cap stopped it, 1 if it bought (the list shifts, so the caller
+    re-reads), or 0 if nothing on this view matched."""
+    _shot, lines = await _read_screen(engine)
+    cart = _wtp_find(lines, "purchase")
+    cart_x = _cx(cart) if cart else 1386
+    for r in sorted(_wtp_rows(lines), key=lambda r: r["y"]):
+        item = next((it for it in items if name_matches(r["name"], it["name"])), None)
+        if not item or _wtp_bought(item["name"]) >= max(1, item.get("max_qty", 1)):
+            continue
+        tot = await _wtp_total_price(engine, r["y"])
+        if tot is None:
+            continue
+        qty = await _wtp_quantity(engine, r["y"])
+        unit = tot / max(1, qty)
+        lo = item.get("min", 0) or 0
+        hi = item.get("max", 0) or 0
+        hi = hi if hi > 0 else 10 ** 12
+        if not (lo <= unit <= hi):
+            continue
+        if cap and (wtp_spent.get() or 0) + tot > cap:
+            _wtp_record(f"spend cap {cap} reached - stopping")
+            wtp_status.set(f"Spend cap {cap} reached")
+            wtp_on.clear()
+            return "cap"
+        await _wtp_buy(engine, {"name": r["name"], "y": r["y"], "total": tot,
+                                "qty": qty, "unit": unit}, item, cart_x)
+        return 1
+    return 0
+
+
+async def _wtp_scout(engine):
+    """Scout mode: walk every tab, clear the search, Refresh, scroll the whole
+    list, and buy any row that matches a watched item within its price range -
+    no per-item search."""
+    game = game_hwnd()
+    if not game or game not in game_windows():
+        wtp_status.set("No game window to work on")
+        return
+    activate_window(game)
+    await asyncio.sleep(0.3)
+    _shot, lines = await _read_screen(engine)
+    if not _wtp_is_open(lines):
+        wtp_status.set("Open the World Trading Post on the active game")
+        return
+    title = _wtp_find(lines, "worldtradingpost") or _wtp_find(lines, "tradingpost")
+    if title:
+        _wtp_click(_cx(title), _cy(title))
+        await asyncio.sleep(0.4)
+    items = [t for t in wtp_targets_list() if t.get("name")]
+    if not items:
+        wtp_status.set("Add at least one item")
+        wtp_on.clear()
+        return
+    cap = _wtp_cap()
+    for tab in WTP_TABS:
+        _wtp_guard()
+        wtp_status.set(f"Scouting {tab}…")
+        _shot, lines = await _read_screen(engine)
+        pt = _wtp_tab_point(lines, tab)
+        if not pt:
+            continue
+        _wtp_click(*pt)
+        time.sleep(0.12)
+        _wtp_click(*pt)
+        await asyncio.sleep(0.6)
+        await _wtp_clear_search(engine)
+        await _wtp_refresh(engine)
+        last_sig = None
+        for _page in range(WTP_SCOUT_PAGES):
+            _wtp_guard()
+            for _ in range(WTP_SCOUT_PAGES):   # buy everything matching on this view
+                res = await _wtp_scout_page(engine, items, cap)
+                if res == "cap":
+                    return
+                if not res:
+                    break
+            _shot, lines = await _read_screen(engine)
+            sig = _wtp_list_signature(_wtp_rows(lines))
+            if sig and sig == last_sig:
+                break                 # list didn't move -> bottom of this tab
+            last_sig = sig
+            _wtp_scroll_down()
+            await asyncio.sleep(0.5)
+    if wtp_on.is_set():
+        wtp_status.set(f"Scouted {len(WTP_TABS)} tabs; spent {wtp_spent.get() or 0}")
+
+
+def wtp_loop(stop):
+    """Background thread: while the sniper is on, sweep the World Trading Post
+    every interval. Pauses the random clicker during a sweep and puts the mouse
+    back afterwards, like the shop scan."""
+    engine = None
+    while not stop.is_set():
+        if not wtp_on.wait(0.3):
+            continue
+        if engine is None:
+            try:
+                engine = create_ocr_engine()
+            except Exception:
+                wtp_status.set("OCR is not installed (winrt packages)")
+                wtp_on.clear()
+                continue
+        if _typing_lock.locked() or overlay_input_open():
+            time.sleep(0.4)
+            continue
+        was_active, _ = clicker_state.snapshot()
+        clicker_state.pause()
+        saved = cursor_pos()
+        try:
+            asyncio.run(_wtp_scout(engine) if _wtp_scout_on() else _wtp_sweep(engine))
+        except _WtpAbort as e:
+            wtp_status.set(f"Paused: {e}")
+            wtp_on.clear()
+        except Exception as e:
+            wtp_status.set(f"Error: {e}")
+            traceback.print_exc()
+            wtp_on.clear()
+        finally:
+            move_mouse(*saved)
+            if was_active:
+                clicker_state.toggle()
+            _wtp_expected[0] = None
+        end = time.monotonic() + _wtp_interval()
+        while time.monotonic() < end and wtp_on.is_set() and not stop.is_set():
+            time.sleep(0.2)
+
+
 class NamesEditor:
     """Second overlay window with CP_NAME_SLOTS numbered name fields.
     Each field is saved to CP_NAMES_PATH and cp_names as soon as it changes,
@@ -4539,16 +6292,35 @@ class ActionsWindow:
         for label, fn, ev in (("Retaliate", retaliate, retaliate_on),
                                ("A. Ress", auto_ress, ress_on),
                                ("A. Party", auto_party, party_on),
-                               ("P. Ress", party_ress, party_ress_on)):
+                               ("P. Ress", party_ress, party_ress_on),
+                               ("WhatsApp", wa_alerts, wa_alerts_on)):
             b = th._button(body, label, fn)
             b.pack(fill="x", pady=(0, th._px(4)))
             self._toggles.append((b, ev, label))
+        # WhatsApp alerts need to know where the party window is: learn it once.
+        th._button(body, "Set party area", self._set_party_area).pack(
+            fill="x", pady=(th._px(6), th._px(2)))
+        self._wa_note = tk.Label(body, text=self._party_area_text(), bg=o.BG, fg=o.DIM,
+                                 font=th._font(8), wraplength=th._px(220), justify="left")
+        self._wa_note.pack(fill="x")
         buttons = tk.Frame(top, bg=o.BG, padx=th._px(12))
         buttons.pack(fill="x", pady=(th._px(2), th._px(10)))
         th._button(buttons, "Done", self.close).pack(fill="x")
         root = overlay.root
         top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
         self._refresh()
+
+    def _party_area_text(self):
+        return ("Party area: set. Dock the party window on the left with HP/MP bars; "
+                "re-set it if you move it."
+                if party_cal.get() else
+                "Party area: NOT set - open your party (members alive) and click Set party area.")
+
+    def _set_party_area(self):
+        ok, msg = set_party_area()
+        if self.window.winfo_exists():
+            self._wa_note.configure(text=msg, fg=self._o.GOLD if ok else self._o.RED)
+            self._refresh()
 
     def _refresh(self):
         if not self.window.winfo_exists():
@@ -4791,6 +6563,7 @@ class RoutesWindow:
 def zone_map_loop(stop_event):
     """While the Hunt Zone window is open, read the character and the nearby
     monsters from the front game's memory, for the window's top-down map."""
+    name_map, last_name_scan = {}, 0.0  # cid->name for the Follow pick list
     while not stop_event.is_set():
         try:
             if not (zone_map_open.get() or follow_map_open.get()):
@@ -4817,6 +6590,20 @@ def zone_map_loop(stop_event):
                     anchor = None
                     if follow_map_open.get():
                         acid = follow_anchor.get()
+                        # Names come from one periodic bulk scan (enumerate_names,
+                        # numpy-vectorised, ~5 s) cached here, NOT a per-id memory
+                        # scan each tick: name_for_cid costs 0.2-2.5 s per unseen
+                        # id, so the old way stalled the first open for seconds x
+                        # the players nearby. players_near itself is cheap.
+                        now = time.monotonic()
+                        if not name_map or now - last_name_scan >= NAME_MAP_INTERVAL:
+                            try:
+                                m = reader.enumerate_names()
+                            except Exception:
+                                m = {}
+                            if m:
+                                name_map = m
+                            last_name_scan = now
                         people = []
                         try:
                             for dist, info in reader.players_near():
@@ -4824,7 +6611,8 @@ def zone_map_loop(stop_event):
                                 if cid in (None, -1, 0):
                                     continue
                                 c32 = cid & 0xFFFFFFFF
-                                name = reader.name_for_cid(cid) or f"cid {c32}"
+                                name = (name_map.get(c32) or reader._cid_names.get(c32)
+                                        or f"cid {c32}")
                                 people.append((dist, name, c32))
                                 if acid is not None and c32 == acid and info.get("pos"):
                                     anchor = (float(info["pos"][0]), float(info["pos"][1]))
@@ -6070,6 +7858,460 @@ class ScanWindow:
         scan_stop.set()
         scan_window_open.clear()
         self.window.after_cancel(self._after)
+        self.window.destroy()
+        self._on_close()
+
+
+class TradingPostWindow:
+    """WORLD TRADING POST window: up to five items to watch, each with a min
+    and max Gold Coin price and how many to buy, plus a refresh interval and a
+    total-spend cap. Start brings the active game to the front, searches the
+    open World Trading Post for each item, and buys matches within range,
+    re-checking the item and price on the confirm dialog before clicking OK.
+    Buys are saved to WTP_BUYS_PATH."""
+
+    def __init__(self, overlay, on_close):
+        self._on_close = on_close
+        self._shown = -1
+        o = self._o = overlay
+
+        top = self.window = tk.Toplevel(o.root)
+        top.title("World Trading Post")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        o._header(top, "Trading post", self.close)
+
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="Buy these items when they're listed in range (unit = total ÷ qty):",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), anchor="w").pack(fill="x")
+
+        def entry(parent, width):
+            e = tk.Entry(parent, bg=o.FIELD, fg=o.TEXT, insertbackground=o.GOLD,
+                         relief="flat", highlightthickness=1, highlightbackground=o.BUTTON_BORDER,
+                         highlightcolor=o.GOLD, font=o._font(9), width=width)
+            e.bind("<FocusIn>", lambda _e: wtp_window_open.set())
+            e.bind("<FocusOut>", lambda _e: wtp_window_open.clear())
+            return e
+
+        tk.Label(body, text="Tab = the category tab the item is under (Misc, Equip, …).",
+                 bg=o.BG, fg=o.DIM, font=o._font(8), anchor="w").pack(fill="x")
+
+        grid = tk.Frame(body, bg=o.BG)
+        grid.pack(fill="x", pady=(o._px(4), o._px(2)))
+        for col, text in enumerate(("Tab", "Item name", "Min", "Max", "Qty")):
+            tk.Label(grid, text=text, bg=o.BG, fg=o.DIM, font=o._font(8),
+                     anchor="w").grid(row=0, column=col, sticky="w", padx=(0, o._px(4)))
+
+        cfg = wtp_cfg.get() or {}
+        targets = cfg.get("targets") or []
+        self._rows = []
+        for i in range(WTP_SLOTS):
+            t = targets[i] if i < len(targets) else {}
+            tab, name = entry(grid, 8), entry(grid, 16)
+            mn, mx, qty = entry(grid, 5), entry(grid, 5), entry(grid, 4)
+            tab.grid(row=i + 1, column=0, padx=(0, o._px(4)), pady=o._px(1))
+            name.grid(row=i + 1, column=1, padx=(0, o._px(4)))
+            mn.grid(row=i + 1, column=2, padx=(0, o._px(4)))
+            mx.grid(row=i + 1, column=3, padx=(0, o._px(4)))
+            qty.grid(row=i + 1, column=4)
+            tab.insert(0, t.get("category", ""))
+            name.insert(0, t.get("name", ""))
+            mn.insert(0, str(t.get("min", 0) or 0))
+            mx.insert(0, str(t.get("max", 0) or 0))
+            qty.insert(0, str(t.get("max_qty", 1) or 1))
+            self._rows.append((tab, name, mn, mx, qty))
+
+        opts = tk.Frame(body, bg=o.BG)
+        opts.pack(fill="x", pady=(o._px(6), o._px(2)))
+        tk.Label(opts, text="Refresh every", bg=o.BG, fg=o.DIM, font=o._font(8)).pack(side="left")
+        self._interval = entry(opts, 5)
+        self._interval.pack(side="left", padx=o._px(4))
+        self._interval.insert(0, str(int(cfg.get("interval", WTP_DEFAULT_INTERVAL) or WTP_DEFAULT_INTERVAL)))
+        tk.Label(opts, text="s    Spend cap", bg=o.BG, fg=o.DIM, font=o._font(8)).pack(side="left")
+        self._cap = entry(opts, 8)
+        self._cap.pack(side="left", padx=o._px(4))
+        self._cap.insert(0, str(cfg.get("cap", 0) or 0))
+        tk.Label(opts, text="(0 = none)", bg=o.BG, fg=o.DIM, font=o._font(8)).pack(side="left")
+
+        self._scout = tk.BooleanVar(value=bool(cfg.get("scout", False)))
+        scout = tk.Checkbutton(body, text="Scout mode: scan every tab (scroll each list), ignore Search",
+                               variable=self._scout, bg=o.BG, fg=o.TEXT, selectcolor=o.FIELD,
+                               activebackground=o.BG, activeforeground=o.TEXT, font=o._font(8),
+                               anchor="w", highlightthickness=0, bd=0)
+        scout.pack(fill="x", pady=(o._px(2), 0))
+
+        buttons = tk.Frame(body, bg=o.BG)
+        buttons.pack(fill="x", pady=(o._px(6), o._px(2)))
+        gap = o._px(6)
+        self._start_button = o._button(buttons, "▶  Start", self._start, primary=True)
+        self._start_button.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        o._button(buttons, "■  Stop", self._stop, dim=True).pack(side="left", fill="x", expand=True)
+
+        self._status = tk.Label(body, text="Open the World Trading Post on the game, then Start.",
+                                bg=o.BG, fg=o.DIM, font=o._font(8), anchor="w", justify="left",
+                                wraplength=o._px(330))
+        self._status.pack(fill="x", pady=(o._px(6), o._px(4)))
+        self._list = tk.Listbox(body, bg=o.FIELD, fg=o.TEXT, relief="flat",
+                                highlightthickness=1, highlightbackground=o.BUTTON_BORDER,
+                                selectbackground=o.BUTTON_HOVER, font=o._font(9),
+                                width=46, height=9, activestyle="none")
+        self._list.pack(fill="both", expand=True)
+        tk.Label(body, text=f"Buys saved to {os.path.basename(WTP_BUYS_PATH)}  •  "
+                            "move the mouse to pause",
+                 bg=o.BG, fg=o.DIM, font=o._font(8)).pack(anchor="w", pady=(o._px(4), 0))
+
+        top.update_idletasks()
+        _, screen_h = screen_size()
+        top.geometry(f"+10+{max(0, screen_h - top.winfo_reqheight() - 70)}")
+        self._poll()
+
+    def _read_targets(self):
+        def num(text, default=0):
+            digits = re.sub(r"[^\d]", "", text or "")
+            return int(digits) if digits else default
+        targets = [{"category": tab.get().strip(), "name": name.get().strip(),
+                    "min": num(mn.get()), "max": num(mx.get()), "max_qty": max(1, num(qty.get(), 1))}
+                   for tab, name, mn, mx, qty in self._rows]
+        interval = max(4, num(self._interval.get(), int(WTP_DEFAULT_INTERVAL)))
+        return targets, interval, num(self._cap.get()), bool(self._scout.get())
+
+    def _start(self):
+        targets, interval, cap, scout = self._read_targets()
+        save_wtp_cfg(targets, interval, cap, scout)
+        if not any(t["name"] for t in targets):
+            wtp_status.set("Add at least one item name first")
+            return
+        self.window.focus_set()
+        wtp_window_open.clear()
+        _wtp_reset_run()
+        _wtp_record("sniper started")
+        wtp_on.set()
+
+    def _stop(self):
+        wtp_on.clear()
+        wtp_status.set("Stopped.")
+
+    def _poll(self):
+        o = self._o
+        running = wtp_on.is_set()
+        self._start_button.configure(text="Watching…" if running else "▶  Start",
+                                     fg=o.DIM if running else o.TEXT)
+        status = wtp_status.get()
+        if status:
+            self._status.configure(text=status,
+                                   fg=o.GOLD if status.startswith(("BOUGHT", "Short")) else o.TEXT)
+        lines = wtp_log_lines()
+        if len(lines) != self._shown:
+            self._list.delete(0, "end")
+            for ln in lines:
+                self._list.insert("end", ln)
+                if "BOUGHT" in ln:
+                    self._list.itemconfigure("end", fg=o.GOLD)
+            self._list.see("end")
+            self._shown = len(lines)
+        self._after = self.window.after(300, self._poll)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        wtp_window_open.clear()
+        self.window.after_cancel(self._after)
+        self.window.destroy()
+        self._on_close()
+
+
+class TargetGearWindow:
+    """TARGET GEAR window: on demand, show what the character you currently have
+    TARGETED has equipped. Reads only when you press Read, and only that target.
+    For other players it can show only their visible (drawn) gear - weapon,
+    armour, cloak, circlet, boots - never their jewels, artifacts or bag, and
+    what shows is the appearance (a new class's look or a costume can differ
+    from the real item)."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Target gear")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("zone", OVERLAY_SCALE))
+        self._build()
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+
+    def _build(self):
+        o, top = self._o, self.window
+        o._header(top, "Target gear", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        tk.Label(body, text="Target a character in-game, then press Read to see what they have equipped.",
+                 bg=o.BG, fg=o.LABEL, font=o._font(9), wraplength=o._px(260),
+                 justify="left").pack(anchor="w")
+        o._button(body, "Read target", self._read).pack(anchor="w", pady=(o._px(6), o._px(4)))
+        self._list = tk.Listbox(body, height=8, bg=o.FIELD, fg=o.TEXT, font=o._font(9),
+                                relief="flat", highlightthickness=1, selectmode="browse",
+                                highlightbackground=o.FIELD_BORDER, selectbackground=o.GOLD,
+                                selectforeground=o.BG, activestyle="none", exportselection=False)
+        self._list.pack(fill="x")
+        self._note = tk.Label(body, text="Visible gear only - jewels, artifacts and bags aren't readable for other players.",
+                              bg=o.BG, fg=o.DIM, font=o._font(8), wraplength=o._px(260),
+                              justify="left")
+        self._note.pack(anchor="w", pady=(o._px(4), 0))
+
+    def _read(self):
+        self._note.configure(text="Reading…", fg=self._o.TEXT)
+        threading.Thread(target=self._do_read, daemon=True).start()
+
+    def _do_read(self):
+        try:
+            lines = read_target_gear()
+        except Exception as e:
+            lines = [f"error: {e}"]
+        try:
+            self.window.after(0, lambda: self._show(lines))
+        except Exception:
+            pass
+
+    def _show(self, lines):
+        if not self.window.winfo_exists():
+            return
+        self._list.delete(0, "end")
+        for ln in lines:
+            self._list.insert("end", ln)
+        self._note.configure(
+            text="Visible gear only - jewels, artifacts and bags aren't readable for other players.",
+            fg=self._o.DIM)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        self.window.destroy()
+        self._on_close()
+
+
+class AutopilotWindow:
+    """AUTOPILOT window: keep the game you're on farming by itself, in the
+    background. Save the farm spot, set the keys, Start. The window is only
+    the control panel - closing it leaves the autopilot running; Stop stops
+    it. What it does is in the AUTOPILOT notes above autopilot_loop."""
+
+    def __init__(self, overlay, on_close):
+        self._overlay = overlay
+        self._on_close = on_close
+        o = overlay
+        top = self.window = tk.Toplevel(o.root)
+        top.title("Autopilot")
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.attributes("-alpha", OVERLAY_ALPHA)
+        top.configure(bg=o.BG, highlightthickness=1,
+                      highlightbackground=o.BORDER, highlightcolor=o.BORDER)
+        top.bind("<Escape>", lambda _e: self.close())
+        self._o = ScaledTheme(overlay, layout_value("zone", OVERLAY_SCALE))
+        self._cfg = load_autopilot_cfg()
+        self._shown = None
+        self._build()
+        root = overlay.root
+        top.geometry(f"+{root.winfo_rootx() + root.winfo_width() + 8}+{root.winfo_rooty()}")
+        self._after = top.after(300, self._poll)
+
+    def _entry(self, parent, value, width=6):
+        o = self._o
+        e = tk.Entry(parent, bg=o.FIELD, fg=o.TEXT, insertbackground=o.TEXT, relief="flat",
+                     font=o._font(9), width=width, justify="center", highlightthickness=1,
+                     highlightbackground=o.FIELD_BORDER)
+        e.insert(0, str(value))
+        e.pack(side="left")
+        return e
+
+    def _row(self, parent, label):
+        o = self._o
+        row = tk.Frame(parent, bg=o.BG)
+        row.pack(fill="x", pady=(o._px(3), 0))
+        tk.Label(row, text=label, bg=o.BG, fg=o.LABEL, font=o._font(9), width=18,
+                 anchor="w").pack(side="left")
+        return row
+
+    def _hint(self, row, text):
+        o = self._o
+        tk.Label(row, text=text, bg=o.BG, fg=o.DIM, font=o._font(8)).pack(side="left", padx=(o._px(4), 0))
+
+    def _spot_text(self):
+        s = self._cfg.get("spot")
+        return "not saved yet" if not s else f"({s['x']:.0f}, {s['y']:.0f}, {(s.get('z') or 0):.0f})"
+
+    def _build(self):
+        o, top, cfg = self._o, self.window, self._cfg
+        o._header(top, "Autopilot", self.close)
+        body = tk.Frame(top, bg=o.BG, padx=o._px(12), pady=o._px(8))
+        body.pack(fill="x")
+        tk.Label(body, text=("Keeps the game farming by itself, in the background: the game's Auto Hunt "
+                             "fights and the walker keeps it near your spot. After a death it waits for a "
+                             "resurrection (e.g. your healer with Party Ress), accepts it and starts Auto "
+                             "Hunt again. Keep the game window open (it can be behind other windows)."),
+                 bg=o.BG, fg=o.LABEL, font=o._font(8), wraplength=o._px(300),
+                 justify="left").pack(anchor="w")
+        row = self._row(body, "Farm spot")
+        self._spot_label = tk.Label(row, text=self._spot_text(), bg=o.BG, fg=o.GOLD, font=o._font(9))
+        self._spot_label.pack(side="left")
+        o._button(body, "Save spot here", self._save_spot).pack(anchor="w", pady=(o._px(3), 0))
+        self._radius = self._entry(self._row(body, "Radius (units)"), cfg["radius"])
+        self._hunt = self._entry(self._row(body, "Auto Hunt key"), cfg["hunt_key"])
+        row = self._row(body, "My Teleport key")
+        self._ret = self._entry(row, cfg["return_key"])
+        self._hint(row, "back to the spot (after Escape)")
+        row = self._row(body, "Escape key")
+        self._esc = self._entry(row, cfg["escape_key"])
+        self._hint(row, "e.g. Scroll of Escape")
+        row = self._row(body, "To Village after (min)")
+        self._village = self._entry(row, cfg["village_minutes"])
+        self._hint(row, "0 = never, wait for a ress")
+        self._stuck = self._entry(self._row(body, "Idle nudge (min)"), cfg["stuck_minutes"])
+        self._rest = self._entry(self._row(body, "Rest after escape (min)"), cfg["escape_minutes"])
+        self._watch_var = tk.BooleanVar(value=bool(cfg["escape_on_watched"]))
+        self._attack_var = tk.BooleanVar(value=bool(cfg["escape_on_attack"]))
+        for text, var in (("Escape when a watched (Radar) player is near", self._watch_var),
+                          ("Escape when a player attacks me", self._attack_var)):
+            tk.Checkbutton(body, text=text, variable=var, bg=o.BG, fg=o.TEXT, selectcolor=o.FIELD,
+                           activebackground=o.BG, activeforeground=o.TEXT, font=o._font(8),
+                           anchor="w", highlightthickness=0, bd=0).pack(fill="x", pady=(o._px(2), 0))
+        self._start_button = o._button(body, "Start", self._toggle, primary=True)
+        self._start_button.pack(anchor="w", pady=(o._px(8), o._px(3)))
+        self._status = tk.Label(body, text="", bg=o.BG, fg=o.GOLD, font=o._font(9),
+                                wraplength=o._px(300), justify="left")
+        self._status.pack(anchor="w")
+        self._log = tk.Listbox(body, height=6, bg=o.FIELD, fg=o.TEXT, font=o._font(8),
+                               relief="flat", highlightthickness=1, highlightbackground=o.FIELD_BORDER,
+                               activestyle="none", exportselection=False)
+        self._log.pack(fill="x", pady=(o._px(4), 0))
+
+    def _collect(self):
+        """The settings as typed (bad numbers keep their last value)."""
+        cfg = self._cfg
+
+        def num(entry, old, low):
+            try:
+                return max(low, float(entry.get().strip()))
+            except ValueError:
+                return old
+
+        cfg["radius"] = num(self._radius, cfg["radius"], 200)
+        cfg["hunt_key"] = self._hunt.get().strip()
+        cfg["return_key"] = self._ret.get().strip()
+        cfg["escape_key"] = self._esc.get().strip()
+        cfg["village_minutes"] = num(self._village, cfg["village_minutes"], 0)
+        cfg["stuck_minutes"] = num(self._stuck, cfg["stuck_minutes"], 1)
+        cfg["escape_minutes"] = num(self._rest, cfg["escape_minutes"], 0)
+        cfg["escape_on_watched"] = bool(self._watch_var.get())
+        cfg["escape_on_attack"] = bool(self._attack_var.get())
+        return cfg
+
+    def _save_spot(self):
+        hwnd = game_hwnd()
+        if hwnd not in game_windows():
+            self._status.configure(text="Click into the game first.", fg=self._o.DIM)
+            return
+        self._status.configure(text="Reading your position...", fg=self._o.TEXT)
+        threading.Thread(target=self._read_spot, args=(hwnd,), daemon=True).start()
+
+    def _read_spot(self, hwnd):  # off the Tk thread: reads the game's memory
+        reader = _mem_reader_for(_window_pid(hwnd))
+        pos = _ap_position(reader) if reader is not None else None
+        try:
+            self.window.after(0, lambda: self._spot_read(pos))
+        except Exception:
+            pass
+
+    def _spot_read(self, pos):
+        if not self.window.winfo_exists():
+            return
+        if pos is None:
+            self._status.configure(text="Couldn't read your position from memory.", fg=self._o.DIM)
+            return
+        self._cfg["spot"] = {"x": round(pos[0]), "y": round(pos[1]), "z": round(pos[2])}
+        save_autopilot_cfg(self._collect())
+        self._spot_label.configure(text=self._spot_text())
+        self._status.configure(text="Farm spot saved.", fg=self._o.GOLD)
+
+    def _toggle(self):
+        if autopilot_on.is_set():
+            autopilot_on.clear()
+            self._status.configure(text="Stopping...", fg=self._o.DIM)
+            return
+        cfg = self._collect()
+        save_autopilot_cfg(cfg)
+        problems = []
+        if not cfg.get("spot"):
+            problems.append("save your farm spot")
+        if spam_key_vk(cfg["hunt_key"]) is None:
+            problems.append("set the Auto Hunt key")
+        for label, key in (("My Teleport", cfg["return_key"]), ("Escape", cfg["escape_key"])):
+            if key and spam_key_vk(key) is None:
+                problems.append(f"the {label} key isn't one I can press (use 1-0, a letter or F1-F12)")
+        hwnd = game_hwnd()
+        if hwnd not in game_windows():
+            problems.append("click into the game first")
+        if problems:
+            self._status.configure(text="Can't start: " + "; ".join(problems) + ".", fg=self._o.DIM)
+            return
+        autopilot_log.clear()
+        autopilot_window.set(hwnd)
+        autopilot_on.set()
+
+    def _poll(self):
+        if not self.window.winfo_exists():
+            return
+        on = autopilot_on.is_set()
+        self._start_button.configure(text="Stop" if on else "Start")
+        status = autopilot_status.get()
+        if status:
+            self._status.configure(text=status, fg=self._o.GOLD if on else self._o.DIM)
+        lines = list(autopilot_log)
+        key = (len(lines), lines[-1] if lines else None)
+        if key != self._shown:
+            self._shown = key
+            self._log.delete(0, "end")
+            for line in lines[-30:]:
+                self._log.insert("end", line)
+            self._log.see("end")
+        self._after = self.window.after(500, self._poll)
+
+    def lift(self):
+        self.window.lift()
+
+    def rect(self):
+        w = self.window
+        return (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+
+    def close(self):
+        try:
+            self.window.after_cancel(self._after)
+        except Exception:
+            pass
+        try:
+            save_autopilot_cfg(self._collect())  # keep what was typed
+        except Exception:
+            pass
         self.window.destroy()
         self._on_close()
 
@@ -7722,6 +9964,9 @@ class Overlay:
         self._admin = is_admin()
         self._names_editor = None
         self._scan_window = None
+        self._trading_post_window = None
+        self._target_gear_window = None
+        self._autopilot_window = None
         self._instances = None
         self._spam_editor = None
         self._mirror_editor = None
@@ -8069,6 +10314,9 @@ class Overlay:
         tile("Zone", "\uE707", self.open_zone)
         tile("Follow", "\uE77B", self.open_follow)
         self._ai_button = tile("AI", "\uE99A", self.open_ai)
+        tile("Trading post", "\uE719", self.open_trading_post)
+        tile("Target gear", "\uE890", self.open_target_gear)
+        tile("Autopilot", "\uE768", self.open_autopilot)
         self._walk_button = tile("2 spots", "\uE8AB", autowalk, show=SHOW_TWO_SPOTS)
         self._roam_button = tile("Auto-roam", "\uE909", auto_roam, show=SHOW_AUTO_ROAM)
         if SHOW_SCAN_SHOPS:
@@ -8124,8 +10372,9 @@ class Overlay:
         elif not over and self._hover_focus:
             self._hover_focus = False
             # Leave the focus with an editor window you may be typing in.
-            if not (self._names_editor or self._scan_window or self._spam_editor
-                    or self._mirror_editor) and is_own_window(front):
+            if not (self._names_editor or self._scan_window or self._trading_post_window
+                    or self._spam_editor or self._mirror_editor or self._autopilot_window) \
+                    and is_own_window(front):
                 activate_window(game_window.get())
         self.root.after(40, self._watch_focus)
 
@@ -8151,6 +10400,36 @@ class Overlay:
 
     def _scan_window_closed(self):
         self._scan_window = None
+
+    def open_trading_post(self):
+        """TRADING POST button: open the World Trading Post sniper window."""
+        if self._trading_post_window:
+            self._trading_post_window.lift()
+        else:
+            self._trading_post_window = TradingPostWindow(self, on_close=self._trading_post_closed)
+
+    def _trading_post_closed(self):
+        self._trading_post_window = None
+
+    def open_target_gear(self):
+        """TARGET GEAR button: open the on-demand target-equipment reader."""
+        if self._target_gear_window:
+            self._target_gear_window.lift()
+        else:
+            self._target_gear_window = TargetGearWindow(self, on_close=self._target_gear_closed)
+
+    def _target_gear_closed(self):
+        self._target_gear_window = None
+
+    def open_autopilot(self):
+        """AUTOPILOT button: open the autopilot control panel."""
+        if self._autopilot_window:
+            self._autopilot_window.lift()
+        else:
+            self._autopilot_window = AutopilotWindow(self, on_close=self._autopilot_closed)
+
+    def _autopilot_closed(self):
+        self._autopilot_window = None
 
     def open_phone_window(self):
         """PHONE button: open the phone connection window, or bring it to the front."""
@@ -8349,11 +10628,13 @@ class Overlay:
         root = self.root
         rects = [self._tab_rect() if self._tucked and not self._slide_after else
                  (root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height())]
-        for window in (self._names_editor, self._scan_window, self._instances,
-                       self._spam_editor, self._mirror_editor, self._phone_window,
+        for window in (self._names_editor, self._scan_window, self._trading_post_window,
+                       self._instances, self._spam_editor, self._mirror_editor, self._phone_window,
                        getattr(self, "_routes_window", None), getattr(self, "_actions_window", None),
                        getattr(self, "_zone_window", None), getattr(self, "_watch_window", None),
-                       getattr(self, "_follow_window", None), getattr(self, "_ai_window", None)):
+                       getattr(self, "_follow_window", None), getattr(self, "_ai_window", None),
+                       getattr(self, "_target_gear_window", None),
+                       getattr(self, "_autopilot_window", None)):
             if window:
                 rects.append(window.rect())
         overlay_rects.set(rects)
@@ -9707,7 +11988,7 @@ def _phone_state():
         "ocr": status,
         "toggles": {"spam": spam_on.is_set(), "retaliate": retaliate_on.is_set(),
                     "ress": ress_on.is_set(), "party": party_on.is_set(),
-                    "party_ress": party_ress_on.is_set()},
+                    "party_ress": party_ress_on.is_set(), "whatsapp": wa_alerts_on.is_set()},
         "spam_keys": " ".join(k for k in settings["keys"] if k),
         "interval_ms": settings["interval_ms"],
         # Everything SPAMEDIT edits, for the phone's Spam settings.
@@ -10038,7 +12319,8 @@ def _phone_action(action, game=None, body=None):
     if action == "cp_names":
         return _phone_cp_names(body or {})
     actions ={"spam": spam, "retaliate": retaliate, "ress": auto_ress,
-               "party": auto_party, "party_ress": party_ress, "invite_cp": invite_cp}
+               "party": auto_party, "party_ress": party_ress, "whatsapp": wa_alerts,
+               "invite_cp": invite_cp}
     if action not in actions:
         return "Unknown button."
     print(f"PHONE: {action}")
@@ -10481,6 +12763,10 @@ def _read_tunnel_output(process):
             tunnel_status.set("on")
             _tunnel["failures"] = 0
             print(f"PHONE: internet link {m.group(0)}")
+            # The link changes every start: send it to your own private
+            # WhatsApp chat (never the group), so you just tap it. The PIN
+            # is not sent - the link alone doesn't get anyone in.
+            notify_whatsapp(f"L2 Helper phone link: {m.group(0)}", private=True)
         elif " ERR " in line or " FTL " in line:
             errors.append(re.sub(r"^\S+\s+", "", line)[:200])
             if tunnel_status.get() == "starting":
@@ -10801,6 +13087,7 @@ PHONE_APP_HTML = r"""<!doctype html>
       <button data-act="ress">A. Ress<span class="state"></span></button>
       <button data-act="party">A. Party<span class="state"></span></button>
       <button data-act="party_ress" class="wide">P. Ress<span class="state"></span></button>
+      <button data-act="whatsapp" class="wide">WhatsApp<span class="state"></span></button>
       <button data-act="invite_cp" class="wide">Invite CP<span class="state"></span></button>
     </div>
     <div class="small" id="spaminfo" style="margin-top:8px"></div>
@@ -10924,7 +13211,7 @@ function render(st) {
     badge.style.display = badge.textContent ? "block" : "none";
   } else badge.style.display = "none";
   const words = {spam: "spamming", retaliate: "watching", ress: "accepting", party: "accepting",
-                 party_ress: "watching the party"};
+                 party_ress: "watching the party", whatsapp: "alerting on death"};
   for (const [k, on] of Object.entries(st.toggles)) {
     const b = document.querySelector(`button[data-act="${k}"]`);
     b.classList.toggle("on", on);
@@ -11375,18 +13662,9 @@ def main():
         return 0
     load_character_names()
 
-    # Get the local AI model ready in the background (start Ollama if needed,
-    # load gemma3) so AI Hunt is instant. Never blocks startup or matters if
-    # Ollama isn't installed - AI Hunt falls back to plain hunting.
-    def _ready_ai_model():
-        try:
-            sys.path.insert(0, os.path.join(SCRIPT_DIR, "tools"))
-            import l2_brain
-            l2_brain.ensure_ready("gemma3:12b")
-        except Exception as e:
-            print(f"AI: model warm-up skipped ({e}).")
-
-    threading.Thread(target=_ready_ai_model, name="ai-model-ready", daemon=True).start()
+    # The local AI model (gemma3, ~8 GB) is NOT loaded at startup any more: AI
+    # Hunt loads it when you turn it on and unloads it when you turn it off, so
+    # it only costs memory while it's actually in use.
 
     workers = [
         start_background(clicker_loop, "clicker"),
@@ -11403,9 +13681,12 @@ def main():
         start_background(roam_loop, "auto-roam"),
         start_background(geowalk_loop, "auto-walk"),
         start_background(skill_rotation_loop, "skills"),
+        start_background(wtp_loop, "wtp"),
+        start_background(autopilot_loop, "autopilot"),
         start_background(retaliate_loop, "retaliate"),
         start_background(ress_loop, "auto-ress"),
         start_background(party_ress_loop, "party-ress"),
+        start_background(wa_alert_loop, "wa-alert"),
         start_background(phone_loop, "phone"),
     ]
 

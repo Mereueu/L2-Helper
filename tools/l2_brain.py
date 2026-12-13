@@ -10,6 +10,7 @@ It talks to the local Ollama model (gemma3 by default) over HTTP, so nothing
 leaves the machine. Every failure path returns a safe default (keep hunting),
 so a slow or missing model never stalls or misdirects the character.
 """
+import base64
 import json
 import os
 import shutil
@@ -204,6 +205,76 @@ def generate_skillbook(class_name, keys, game="current retail Lineage 2", model=
             continue
     out.sort(key=lambda s: s["priority"])
     return out
+
+
+def read_wtp_rows(png_bytes, model=MODEL, url=OLLAMA_URL, timeout=60):
+    """Read a World Trading Post listing table from a cropped screenshot, using
+    the vision model. `png_bytes` is a PNG of just the table (header + rows).
+    Returns a list of {name, qty, total, unit} in top-to-bottom order, numbers
+    parsed where possible, or [] on any failure. The game's tiny stylised font
+    defeats plain OCR, so the vision model reads the whole table in context."""
+    gen = url.rsplit("/api/", 1)[0] + "/api/generate"
+    prompt = (
+        "This image is a listing table from a game's World Trading Post. It has the "
+        "columns: Selling Item (name), Quantity, Total Price (gold coins), Unit Price "
+        "(gold coins). Read EVERY row from top to bottom, carefully reading small numbers "
+        "like 11 vs 12 and decimals. Reply with ONLY compact JSON and nothing else: "
+        '{"rows":[{"name":"<item name>","quantity":<integer>,"total":<number>,"unit":<number>}]}. '
+        "Prices and quantities are plain numbers with no commas; omit the gold-coin word."
+    )
+    try:
+        body = json.dumps({
+            "model": model,
+            "prompt": prompt,
+            "images": [base64.b64encode(png_bytes).decode("ascii")],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0, "num_predict": 1200},
+        }).encode("utf-8")
+        req = urllib.request.Request(gen, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            parsed = json.loads(json.loads(resp.read()).get("response", "{}"))
+    except Exception:
+        return []
+
+    def num(v):
+        try:
+            return float(str(v).replace(",", "")) if v is not None and str(v) != "" else None
+        except (TypeError, ValueError):
+            return None
+
+    rows = []
+    for r in (parsed.get("rows") or []):
+        try:
+            name = str(r.get("name", "")).strip()
+        except Exception:
+            continue
+        if not name:
+            continue
+        q = num(r.get("quantity"))
+        rows.append({
+            "name": name,
+            "qty": int(q) if q and q >= 1 else 1,
+            "total": num(r.get("total")),
+            "unit": num(r.get("unit")),
+        })
+    return rows
+
+
+def unload_model(model=MODEL, url=OLLAMA_URL, timeout=10):
+    """Ask Ollama to drop the model from memory now (keep_alive 0), so it only
+    holds its ~8 GB while something is actually using it. Best-effort."""
+    if not ollama_running(url):
+        return False
+    gen = url.rsplit("/api/", 1)[0] + "/api/generate"
+    try:
+        body = json.dumps({"model": model, "keep_alive": 0}).encode("utf-8")
+        req = urllib.request.Request(gen, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+        return True
+    except Exception:
+        return False
 
 
 def warm_model(model=MODEL, url=OLLAMA_URL, keep="10m", timeout=300):
