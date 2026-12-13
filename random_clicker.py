@@ -170,7 +170,7 @@ MODIFIER_KEYS = (0x10, 0x11, 0x12, 0x5B, 0x5C)  # Shift, Ctrl, Alt, the Windows 
 # with a live preview of every game window; click one to switch to it.
 GAME_PROCESS_NAMES = ("l2.bin", "l2.exe")  # the game's program file, lower case
 INSTANCE_PREVIEW_WIDTH = 260  # px; smaller when many games don't fit the screen
-# The previews are labelled with each game's character name ("112 GayPing"),
+# The previews are labelled with each game's character name ("112 Main"),
 # read from its status window (above the CP/HP/MP/VP bars, wherever it has
 # been moved) whenever that game is in front.
 CHARACTER_NAME_INTERVAL_SECONDS = 3.0
@@ -1074,7 +1074,7 @@ async def read_character_name(engine):
     spots = find_status_labels(width, height, bgra)
     if not spots:
         return
-    # The name line ("112 GayPing") sits just above the CP label.
+    # The name line ("112 Main") sits just above the CP label.
     x, y = spots[0]
     lines = await ocr_region(engine, origin.x + max(0, x - 9),
                              origin.y + max(0, y - 27), 220, 26, scale=2)
@@ -2176,7 +2176,7 @@ def ress_loop(stop_event):
 # to the dead character, press OK on the resurrection offer, press Z (Auto
 # Hunt on again), SPAM on again as it was.
 PARTY_RESS_SETTINGS_PATH = os.path.join(SCRIPT_DIR, "party_ress.json")  # {"healer": name}
-PARTY_RESS_HEALER = "Thyme"  # the healer, unless party_ress.json says another
+PARTY_RESS_HEALER = "Healer"  # the healer, unless party_ress.json says another
 PARTY_RESS_CHECK_SECONDS = 1.0
 PARTY_RESS_DEAD_READINGS = 2  # seen dead this many checks in a row: dead
 PARTY_RESS_RETRY_SECONDS = 30  # wait this long before trying the same character again

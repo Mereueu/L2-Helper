@@ -62,7 +62,7 @@ def load_plan(folder, absolute=False):
 
 def main():
     folder = sys.argv[1]
-    name = sys.argv[2] if len(sys.argv) > 2 else "Thyme"
+    name = sys.argv[2] if len(sys.argv) > 2 else "Main"
     log = open(os.path.join(folder, "replay_log.txt"), "w", buffering=1)
     game = find_game(name)
     user32 = ctypes.windll.user32

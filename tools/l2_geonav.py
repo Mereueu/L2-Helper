@@ -2101,7 +2101,7 @@ class GeoWalker:
 def _cli_record(args):
     """record <character> [path name]: drop breadcrumbs as you walk, Esc to finish."""
     import threading
-    name = args[0] if args else "Tatae"
+    name = args[0] if args else "Main"
     path_name = args[1] if len(args) > 1 else time.strftime("path_%H%M%S")
     game = find_game(name)
     if not game:
@@ -2125,7 +2125,7 @@ def _cli_walk(args):
     import threading
     wasd = "wasd" in args
     args = [a for a in args if a != "wasd"]
-    name = args[0] if args else "Tatae"
+    name = args[0] if args else "Main"
     path_name = args[1] if len(args) > 1 else None
     minutes = float(args[2]) if len(args) > 2 else 30.0
     pts = load_path(path_name) if path_name else None
@@ -2155,7 +2155,7 @@ def main():
         return _cli_record(sys.argv[2:])
     if sys.argv[1:2] == ["walk"]:
         return _cli_walk(sys.argv[2:])
-    name = sys.argv[1] if len(sys.argv) > 1 else "Tatae"
+    name = sys.argv[1] if len(sys.argv) > 1 else "Main"
     minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 10.0
     goal = tuple(float(v) for v in sys.argv[3].split(",")) if len(sys.argv) > 3 else None
     folder = os.path.join(r.CAPTURE_DIR, "geonav", f"{name}_{time.strftime('%Y-%m-%d_%H-%M-%S')}")

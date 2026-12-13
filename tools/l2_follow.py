@@ -77,7 +77,7 @@ class Stop(Exception):
 
 def main():
     folder, until = sys.argv[1], float(sys.argv[2])
-    name = sys.argv[3] if len(sys.argv) > 3 else "Thyme"
+    name = sys.argv[3] if len(sys.argv) > 3 else "Main"
     log = open(os.path.join(folder, "follow_log.txt"), "w", buffering=1)
     t_start = time.monotonic()
 

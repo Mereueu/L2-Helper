@@ -101,7 +101,7 @@ def find_game(name):
     except (OSError, ValueError):
         names = {}
     for hwnd_text, entry in names.items():
-        # In Dethrone the game adds a server tag: "Thyme_12".
+        # In Dethrone the game adds a server tag: "Name_12".
         known = re.sub(r"_\d+$", "", entry.get("name", "").strip(",. "))
         if known == name and int(hwnd_text) in r.game_windows():
             return int(hwnd_text)
@@ -112,7 +112,7 @@ def main():
     # --frames-only: only pictures of the route - no keys, clicks or mouse.
     frames_only = "--frames-only" in sys.argv
     args = [a for a in sys.argv[1:] if a != "--frames-only"]
-    name = args[0] if args else "Thyme"
+    name = args[0] if args else "Main"
     minutes = float(args[1]) if len(args) > 1 else 30
     game = find_game(name)
     if not game:

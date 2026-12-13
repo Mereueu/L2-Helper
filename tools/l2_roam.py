@@ -99,7 +99,7 @@ def column_x(col):
 
 
 def main():
-    name = sys.argv[1] if len(sys.argv) > 1 else "Tatae"
+    name = sys.argv[1] if len(sys.argv) > 1 else "Main"
     minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 10.0
     folder = os.path.join(r.CAPTURE_DIR, "roam", f"{name}_{time.strftime('%Y-%m-%d_%H-%M-%S')}")
     os.makedirs(folder)

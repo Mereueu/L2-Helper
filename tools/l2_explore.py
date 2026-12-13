@@ -48,7 +48,7 @@ STUCK_MAP_SECONDS = 1.5
 MOVE_MIN = 4.0
 UNSTICK_HOLD = 0.7  # seconds each direction key is held while getting unstuck
 IDLE_SECONDS = 2.0  # facing the goal but not walking this long: choose another way
-PER_DEG_DEFAULT = -5.67  # mouse counts per degree, measured on Tatae (if calibrating fails)
+PER_DEG_DEFAULT = -5.67  # mouse counts per degree, measured on one character (if calibrating fails)
 # Most of the time follow the centre line of the corridors and rooms (drawn
 # from the minimap); the rest explore freely by the rays.
 LINE_SHARE = 0.0  # off: the rays (distance to walls) steer, not the centre line
@@ -65,7 +65,7 @@ class Stop(Exception):
 
 
 def main():
-    name = sys.argv[1] if len(sys.argv) > 1 else "Tatae"
+    name = sys.argv[1] if len(sys.argv) > 1 else "Main"
     minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 5.0
     folder = os.path.join(r.CAPTURE_DIR, "explore", f"{name}_{time.strftime('%Y-%m-%d_%H-%M-%S')}")
     os.makedirs(folder)
